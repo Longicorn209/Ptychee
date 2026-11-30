@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use Ptychee in your research, please cite this software."
 title: "Ptychee: A Python Toolbox for 4D-STEM Data Analysis and Reconstruction"
 type: software
-version: "2.1"
+version: "v2.1"
 date-released: "2026-11-23"
 authors:
   - family-names: Wang
