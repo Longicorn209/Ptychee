@@ -8,7 +8,7 @@ A lightweight demonstration toolbox for 4D-STEM data analysis and reconstruction
 
 This repository contains a collection of reconstruction and visualization routines for 4D-STEM datasets, including ptychographic reconstruction and other diffraction-based imaging methods.
 
-The code is provided as a compact demonstration package together with a sample dataset and four Jupyter notebook tutorials.
+The code is provided as a compact demonstration package together with a sample dataset and several Jupyter notebook tutorials.
 
 ## Features
 
@@ -18,11 +18,11 @@ Current demonstration modules include:
 - Diffraction pattern rotation estimation
 - Center-of-Mass (CoM) and integrated CoM (iCoM) analysis
 - Virtual detector imaging
-- Simple parallax reconstruction (acBF)
+- Simple parallax reconstruction (tcBF)
 - Ptychographic reconstruction:<br>
-    \* analytical WDD and SSB methods<br>
-    \* 3D LINV method (https://arxiv.org/abs/2610.15303)<br>
-    \* iterative LSQML and ePIE methods → with probe aberration fitting, scan position correction and adaptive propagater
+    \* Analytical WDD and SSB methods<br>
+    \* 3D linear inversion (LINV) method (https://arxiv.org/abs/2610.15303)<br>
+    \* Iterative LSQML and ePIE methods, with probe aberration fitting, scan-position correction, and adaptive propagator updates
 
 ## Installation
 ```bash
@@ -33,8 +33,9 @@ cd Ptychee
 pip install -r requirements.txt
 ```
 
-## Tested Environment
-- CUDA              12.4 / Apple MPS
+## Tested Environments
+- CUDA              12.4
+- Apple MPS         Supported
 - Python            3.11
 - PyTorch           2.1.1
 - NumPy             1.26.4
@@ -50,12 +51,7 @@ Launch Jupyter Notebook
 jupyter notebook
 ```
 
-Open and execute all cells in each notebook:
-
-- run_ptyChee_01_xxx.ipynb  
-- run_ptyChee_02_xxx.ipynb  
-- run_ptyChee_03_xxx.ipynb  
-- ... ...
+Open the Jupyter notebooks (`run_ptyChee_*.ipynb`) and execute the cells to explore the demonstration workflows.
 
 ## Dataset
 
@@ -67,11 +63,15 @@ Before running the demo, please unzip the dataset.
 
 ## Citation
 
-If you use this repository in academic work, please cite the associated publications:
+If you use this repository in academic work, please cite the following associated publications:
 
 https://doi.org/10.1038/s41586-025-09693-6
 
 https://doi.org/10.1021/jacs.5c03627
+
+## Acknowledgements
+
+The authors would like to thank Enci Zhang for their valuable assistance during the early stages of code development.
 
 ## License
 
