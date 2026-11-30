@@ -2,20 +2,18 @@ cff-version: 1.2.0
 message: "If you use Ptychee in your research, please cite this software."
 title: "Ptychee: A Python Toolbox for 4D-STEM Data Analysis and Reconstruction"
 type: software
-version: "v2.1"
+version: "2.1"
 date-released: "2026-11-23"
 authors:
-
-family-names: Wang
-given-names: Zeyu
-
-family-names: Wu
-given-names: Xiaoyan
+  - family-names: Wang
+    given-names: Zeyu
+  - family-names: Wu
+    given-names: Xiaoyan
 url: "https://github.com/Longicorn209/Ptychee"
 license: GPL-3.0-only
 abstract: >
-Ptychee is a lightweight demonstration toolbox for 4D-STEM data analysis
-and reconstruction, developed in Python and PyTorch. It provides
-preprocessing, visualization, diffraction-based imaging, and
-ptychographic reconstruction methods, including analytical WDD and SSB,
-3D linear inversion (LINV), and iterative LSQML and ePIE methods.
+  Ptychee is a lightweight demonstration toolbox for 4D-STEM data analysis
+  and reconstruction, developed in Python and PyTorch. It provides
+  preprocessing, visualization, diffraction-based imaging, and
+  ptychographic reconstruction methods, including analytical WDD and SSB,
+  3D linear inversion (LINV), and iterative LSQML and ePIE methods.
