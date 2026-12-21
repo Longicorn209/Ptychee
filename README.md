@@ -18,11 +18,12 @@ Current demonstration modules include:
 - Diffraction pattern rotation estimation
 - Center-of-Mass (CoM) and integrated CoM (iCoM) analysis
 - Virtual detector imaging
-- Simple parallax reconstruction (acBF)
+- Aberration-corrected bright-field imaging (acBF)
+- Dimensionality reduction of 4D-STEM data (NMF, PCA, ICA)
 - Ptychographic reconstruction:<br>
     \* Analytical WDD and SSB methods<br>
     \* 3D linear inversion (LINV) method (https://arxiv.org/abs/2610.15303)<br>
-    \* Iterative LSQML and ePIE methods, with probe aberration fitting, scan-position correction, and adaptive propagator updates
+    \* Iterative LSQML and ePIE / rPIE methods, with probe aberration fitting, scan-position correction, and adaptive propagator updates<br>
 
 ## Installation
 ```bash
@@ -41,7 +42,6 @@ pip install -r requirements.txt
 - NumPy             1.26.4
 - Matplotlib        3.10.3
 - Tifffile          2023.9.26
-- Scikit-Image      0.22.0
 
 ## Quick Start
 
@@ -55,11 +55,13 @@ Open the Jupyter notebooks (`run_ptyChee_*.ipynb`) and execute the cells to expl
 
 ## Dataset
 
-A small example dataset is provided in the `data/` directory for demonstration and testing.
+A small example dataset, `MAPbI3_HT200_a13_ss0.3_31_F3sum` (used by notebooks 01–06), is provided in the `data/` directory for demonstration and testing.
 
 The dataset is stored in compressed `.zip` format due to high sparsity.
 
-Before running the demo, please unzip the dataset.
+Before running the demo, please unzip the dataset into `data/`.
+
+Notebook 07 uses the dataset `rawdata_1x_crop.mat` (from https://doi.org/10.1038/s41467-020-16688-6), which is not included; download it from https://data.paradim.org/doi/g4wa-0j57/ and place it in `data/`.
 
 ## Citation
 
