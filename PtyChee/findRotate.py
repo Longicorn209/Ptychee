@@ -15,25 +15,42 @@ from .utils import print_and_log, annular_mask
 
 
 def calcualte_CoM_origin(data_4D, aperture_radius, center_dx, center_dy,
-                  inner_radius, 
-                  outer_radius, 
+                  inner_radius,
+                  outer_radius,
+                  chunk_bytes = 2**28,
                   ):
-    
+    """Centre of mass of every CBED inside the annular ROI, in detector pixels relative to the BF centre.
+
+    CoM = sum(I * r) / sum(I) over the ROI (normalized by the intensity in the ROI, so variations of the dose or of
+    the total scattered intensity do not appear as CoM contrast). The scan rows are processed in chunks, so no full
+    size copy of the 4D data is made. Returns gx + 1j*gy (sy, sx).
+    """
+
     print_and_log('')
     print_and_log(f'################## Original CoM Process ##################')
     print_and_log(f'inner_radiuss: {inner_radius} Alpha')
     print_and_log(f'outer_radius: {outer_radius} Alpha')
 
 
-    paCBED = np.mean(data_4D,(0,1))
-    dy, dx = paCBED.shape
+    sy, sx, dy, dx = data_4D.shape
 
     Annular_ROI = annular_mask(dy, dx, aperture_radius*inner_radius, aperture_radius*outer_radius, center_dy, center_dx)
-    masked_4D = data_4D * Annular_ROI
 
     X, Y = np.meshgrid(np.arange(dx)-center_dx, np.arange(dy)-center_dy)
-    gx = np.average(masked_4D * X, axis=(2, 3))
-    gy = np.average(masked_4D * Y, axis=(2, 3))
+    weights = np.stack([Annular_ROI, Annular_ROI * X, Annular_ROI * Y])              # (3, dy, dx)
+
+    sums = np.zeros((3, sy, sx))
+    rows = max(1, int(chunk_bytes // (sx * dy * dx * 8)))
+    for r0 in range(0, sy, rows):
+        block = np.asarray(data_4D[r0:r0+rows], dtype=np.float64)
+        sums[:, r0:r0+rows] = np.tensordot(weights, block, axes=([1, 2], [2, 3]))
+
+    total = sums[0]
+    valid = total > 0
+    if not valid.all():
+        print_and_log(f'Warning: {np.sum(~valid)} scan positions have no positive intensity in the ROI, their CoM is set to 0')
+    gx = np.divide(sums[1], total, out=np.zeros_like(total), where=valid)
+    gy = np.divide(sums[2], total, out=np.zeros_like(total), where=valid)
 
     return gx + 1j*gy
 

@@ -20,6 +20,7 @@ from .utils import print_and_log, log_to_file, get_subplot_grid, RGB_Complex_Plo
 # ==========================================================================
 
 def _resolve_device(device):
+    """torch.device from a device name, None or 'None' give the CPU."""
 
     if device is None or device == 'None':
         return torch.device('cpu')
@@ -30,6 +31,7 @@ def _resolve_device(device):
 
 
 def _f64(x):
+    """Cast a tensor to float64 (moved to the CPU on MPS, which has no float64)."""
 
     # MPS has no float64, fall back to CPU for the (small) high-precision reductions.
     if x.device.type == 'mps':
@@ -41,6 +43,11 @@ def _f64(x):
 
 
 def _prepare_matrix(data_4D, nonneg=False):
+    """Reshape a 4D-STEM dataset to a contiguous float32 matrix (sy*sx, dy*dx).
+
+    Non-finite values are replaced by 0 and, with nonneg=True, negative values are clipped at 0
+    (copies are made only when needed, the input is never modified).
+    """
 
     sy, sx, dy, dx = data_4D.shape
     X_np = np.ascontiguousarray(data_4D.reshape(-1, dy * dx), dtype=np.float32)
@@ -69,6 +76,7 @@ class BlockedMatrix:
     """
 
     def __init__(self, X_np, n_block, device, max_block_bytes=2**30):
+        """Wrap the CPU matrix X_np, split into at least n_block row blocks of at most max_block_bytes each."""
 
         if not isinstance(n_block, int) or n_block < 1:
             raise ValueError('n_block must be a positive integer.')
@@ -85,6 +93,7 @@ class BlockedMatrix:
             self.cached = self.X.to(self.device)
 
     def __iter__(self):
+        """Yield (start, end, X_block) for every row block, the block already on the device."""
 
         if self.cached is not None:
             yield 0, self.N, self.cached
@@ -98,6 +107,7 @@ class BlockedMatrix:
 
 
 def _chunked_norms(X, chunk=1 << 20):
+    """L2 norms of fixed-size chunks of X (float64 accumulation where available); the caller sums their squares."""
 
     # L2 norms of fixed-size chunks (short accumulation chains, float64 inside the chunk where the device has it);
     # the caller sums their squares in float64. A single float32 reduction over ~1e8 elements can be off by several percent.
@@ -111,6 +121,7 @@ def _chunked_norms(X, chunk=1 << 20):
 
 @torch.no_grad()
 def _exact_residual_sq(blocks, Wt, H, rows=1024):
+    """Squared Frobenius norm ||X - W H||_F^2 computed explicitly in one extra pass over the blocks."""
 
     # ||X - W H||_F^2 computed explicitly (one extra pass), used when the fast formula is unreliable.
     parts = []
@@ -128,6 +139,7 @@ def _exact_residual_sq(blocks, Wt, H, rows=1024):
 
 @torch.no_grad()
 def _block_stats(blocks):
+    """Column sums (float64, CPU) and squared Frobenius norm of a blocked matrix, in one pass."""
 
     # Column sums (float64, CPU) and ||X||_F^2 (float64). One pass, no per-block sync.
     sums = []
@@ -146,6 +158,7 @@ def _block_stats(blocks):
 
 
 def _progress_str(label, i, iter_max, time_i0, start_time):
+    """Text of the progress bar (percentage, speed, elapsed and remaining time) for iteration i of iter_max."""
 
     time_is = time.perf_counter() - time_i0
     speed = 1 / max(time_is, 1e-12)
@@ -165,6 +178,7 @@ def _progress_str(label, i, iter_max, time_i0, start_time):
 
 
 def _mean_abs_corr(F):
+    """Mean absolute off-diagonal correlation between the rows (components) of F (K, n); 0 for K < 2."""
 
     # F: (K, n), every row is one component.
     K = F.shape[0]
@@ -181,6 +195,7 @@ def _mean_abs_corr(F):
 
 
 def _fix_sign(U, V):
+    """Deterministic sign convention of paired factors: the largest-magnitude entry of every column of V is positive."""
 
     # Deterministic sign convention: the largest-magnitude entry of every V column is positive.
     idx = torch.argmax(V.abs(), dim=0)
@@ -191,6 +206,7 @@ def _fix_sign(U, V):
 
 
 def _check_output(W, H, label):
+    """Log a warning if the factors W, H contain NaN/Inf or all-zero components."""
 
     # Report NaN/Inf and all-zero components instead of failing silently later in the plots.
     if not (np.isfinite(W).all() and np.isfinite(H).all()):
@@ -284,6 +300,11 @@ def _randomized_pca(blocks, K, n_oversamples, n_power_iter, dev, random_state, c
 
 @torch.no_grad()
 def nndsvd_init(X, rank, seed=0, device=None, stats=None):
+    """NNDSVD initialization of a rank-`rank` nonnegative factorization X ~ W H.
+
+    The leading singular triplets of X (randomized SVD, no centering) are split into positive and negative parts and the
+    dominant part of every pair is kept. X: CPU tensor (N, M) or BlockedMatrix. Returns W (N, rank) and H (rank, M).
+    """
 
     # X can be a CPU torch tensor (N x M) or a BlockedMatrix.
     if isinstance(X, BlockedMatrix):
@@ -505,6 +526,7 @@ def _hals_nmf_torch(blocks, n_components, iter_max, tol, n_inner, alpha_W, alpha
 
 
 def _log_nmf_params(dev, n_components, iter_max, tol, n_block, alpha_W, alpha_H, l1_ratio, n_inner):
+    """Log the parameters of an NMF run."""
 
     print_and_log('')
     print_and_log('##################### NMF Parameters ######################')
@@ -523,6 +545,13 @@ def _log_nmf_params(dev, n_components, iter_max, tol, n_block, alpha_W, alpha_H,
 
 @torch.no_grad()
 def fast_hals_NMF(data_4D, n_components, iter_max=500, tol=1e-7, n_block=1, alpha_W=0.0, alpha_H=0.0, l1_ratio=0.0, device=None, n_inner=3, random_state=0):
+    """Nonnegative matrix factorization of a 4D-STEM dataset by fast HALS.
+
+    The data are reshaped to X (sy*sx, dy*dx) >= 0 and factorized as X ~ W H with n_components components, NNDSVD
+    initialization and n_inner inner HALS sweeps per iteration, until iter_max or a relative error change below tol.
+    alpha_W, alpha_H, l1_ratio: elastic-net regularization of W and H. n_block: row blocks (memory), device: torch device.
+    Returns W (n_components, sy, sx) (real-space maps), H (n_components, dy, dx) (diffraction patterns) and the error list.
+    """
 
     dev = _resolve_device(device)
 
@@ -565,6 +594,12 @@ def fast_hals_NMF(data_4D, n_components, iter_max=500, tol=1e-7, n_block=1, alph
 # Perform PCA using randomized SVD.
 @torch.no_grad()
 def PCA(data_4D, n_components, n_block=1, device=None, n_oversamples=10, n_power_iter=2, random_state=0):
+    """Principal component analysis of a 4D-STEM dataset by randomized SVD of the mean-centred matrix (sy*sx, dy*dx).
+
+    n_oversamples, n_power_iter: randomized SVD parameters; n_block: row blocks (memory); device: torch device.
+    Returns W (n_components, sy, sx) (scores scaled by the singular values), H (n_components, dy, dx) (principal
+    directions) and Lambda (diagonal matrix of the covariance eigenvalues).
+    """
 
     dev = _resolve_device(device)
 
@@ -637,6 +672,12 @@ def PCA(data_4D, n_components, n_block=1, device=None, n_oversamples=10, n_power
 # Perform FastICA with randomized PCA whitening.
 @torch.no_grad()
 def fast_ICA(data_4D, n_components, iter_max=500, tol=1e-7, n_block=1, device=None, n_oversamples=10, n_power_iter=2, random_state=0):
+    """Independent component analysis of a 4D-STEM dataset (FastICA after PCA whitening).
+
+    The data are whitened by randomized PCA to n_components dimensions and rotated by FastICA (iter_max, tol).
+    Components are made positively skewed and sorted by the norm of H.
+    Returns W (n_components, sy, sx) (real-space maps) and H (n_components, dy, dx) (diffraction patterns).
+    """
 
     dev = _resolve_device(device)
 
@@ -840,11 +881,13 @@ def nonnegative_ica_rotation(W0, H0, n_components=None, beta=1.0, neg_tol=0.0, i
     tau_h = neg_tol * (nh / Hh.numel()).sqrt()
 
     def cost(Q):
+        """Penalty of the negative parts of the rotated sources (z Q) and patterns (Q^T H)."""
         Y = z @ Q
         Hq = Q.T @ Hh
         return (Y + tau_z).clamp(max=0).square().sum() / nz + beta * (Hq + tau_h).clamp(max=0).square().sum() / nh
 
     def grad(Q):
+        """Gradient of cost with respect to the rotation Q."""
         Y = z @ Q
         Hq = Q.T @ Hh
         return 2 * z.T @ (Y + tau_z).clamp(max=0) / nz + beta * 2 * Hh @ (Hq + tau_h).clamp(max=0).T / nh

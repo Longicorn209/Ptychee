@@ -14,6 +14,11 @@ from datetime import datetime
 
 _LOG_DIR = None
 def log_to_file(message, filename="log.txt"):
+    """Append a message to the log file of this run.
+
+    The run directory results/<timestamp> is created at the first call and reused afterwards.
+    Returns the run directory.
+    """
     global _LOG_DIR
     if _LOG_DIR is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -27,7 +32,19 @@ def log_to_file(message, filename="log.txt"):
 
 
 
+def get_log_dir():
+    """Run directory results/<timestamp> of this run (created at the first call, as log_to_file does), nothing is written."""
+    global _LOG_DIR
+    if _LOG_DIR is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        _LOG_DIR = os.path.join("results", timestamp)
+        os.makedirs(_LOG_DIR, exist_ok=True)
+    return _LOG_DIR
+
+
+
 def print_and_log(message):
+    """Print a message and append it to the log file of this run. Returns the run directory."""
     print(message)
     _LOG_DIR = log_to_file(message)
     return _LOG_DIR
@@ -35,11 +52,13 @@ def print_and_log(message):
 
 
 def FFT_Log(objectFunc):
+    """Log of the modulus of the centred 2D FFT of an image (for display)."""
     return np.log(np.abs(np.fft.fftshift(np.fft.fft2(objectFunc))+1e-5))
 
 
 
 def Power_Spectrum_Log(objectFunc):
+    """Log of the power spectrum |FFT|^2 of an image, centred and clipped at 1e-12 (for display)."""
     obj_fft = np.fft.fftshift(np.fft.fft2(objectFunc))
     power_spectrum = np.abs(obj_fft * np.conj(obj_fft))
     safe_ps = np.clip(power_spectrum, a_min=1e-12, a_max=None)
@@ -48,6 +67,7 @@ def Power_Spectrum_Log(objectFunc):
 
 
 def get_subplot_grid(n):
+    """Number of subplot rows and columns (rows <= columns) of a near-square grid holding n panels."""
     row = int(n**0.5)
     col = (n + row - 1) // row 
 
@@ -58,6 +78,7 @@ def get_subplot_grid(n):
 
 
 def RGB_Complex_Plot(a):
+    """Show a complex array as an HSV image: hue = phase, value = amplitude normalized to its maximum."""
     H = ((np.angle(a)+np.pi) % (2*np.pi)) / (2*np.pi)
     S = np.ones_like(H)
     V = np.abs(a) / np.max(np.abs(a))
@@ -72,6 +93,7 @@ def RGB_Complex_Plot(a):
 
 
 def calculate_wavelength(Voltage):
+    """Relativistic electron wavelength in Å for an accelerating voltage in kV."""
     emass = 510.99906
     hc = 12.3984244
     return hc/np.sqrt(Voltage * (2*emass + Voltage))
@@ -79,12 +101,14 @@ def calculate_wavelength(Voltage):
 
 
 def r_map(y, x, yc, xc):
+    """Distance of every pixel of a (y, x) grid from the point (yc, xc), in pixels."""
     xx, yy = np.meshgrid(np.arange(x)-xc, np.arange(y)-yc)
     return np.sqrt(xx**2+yy**2)
 
 
 
 def annular_mask(y, x, inner_r, outer_r, yc=None, xc=None):
+    """Binary annular mask on a (y, x) grid: 1 where inner_r <= r < outer_r around (yc, xc), default centre (y/2, x/2)."""
     if yc == None:
         yc = y/2
     if xc == None:
@@ -95,6 +119,12 @@ def annular_mask(y, x, inner_r, outer_r, yc=None, xc=None):
 
 
 def Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus, yc=None, xc=None, Cs=0):
+    """Aberration phase of defocus and spherical aberration on the detector grid.
+
+    chi = 2*pi/lambda * (defocus*theta^2/2 + Cs*theta^4/4), theta = |q|*lambda measured from (yc, xc)
+    (default centre (dy/2, dx/2)). defocus and Cs in Å, reciprocalSpace_pixel_size in 1/Å/pixel, Voltage in kV.
+    Returns chi (dy, dx) in rad and theta (dy, dx) in rad.
+    """
     if yc == None:
         yc = dy/2
     if xc == None:
@@ -111,6 +141,13 @@ def Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus, yc=None, x
 
 
 def PACBED_identify(data_4D, BF_threshold=0.5, forced_aperture_radius = None):
+    """Position-averaged CBED and bright-field disk geometry of a 4D-STEM dataset.
+
+    The BF disk is the region of the normalized PACBED above BF_threshold; its centre is the centroid of the disk and
+    its radius the mean distance of the disk edge from that centre (or forced_aperture_radius when given).
+    Logs basic information about the data.
+    Returns paCBED (dy, dx), aperture_radius (pixels), center_x, center_y (pixels, 0-based).
+    """
     
     print_and_log('')
     print_and_log(f'#################### Data Information ####################')
@@ -145,6 +182,7 @@ def PACBED_identify(data_4D, BF_threshold=0.5, forced_aperture_radius = None):
 
 
 def calculate_recipro_pixeSize(Voltage, alpha, aperture_radius):
+    """Reciprocal-space pixel size in 1/Å/pixel from the convergence semi-angle alpha (rad) and the BF disk radius (pixels)."""
 
     wavelength = calculate_wavelength(Voltage)
 
@@ -155,3 +193,95 @@ def calculate_recipro_pixeSize(Voltage, alpha, aperture_radius):
     print_and_log(f'reciprocal space pixel size: {reciprocalSpace_pixel_size} 1/Å/pixel')
 
     return reciprocalSpace_pixel_size
+
+def _spline3_prefilter_1d(c, axis):
+    """Cubic B-spline coefficients along one axis (Unser recursive filter, mirror boundary), in place, float64/complex128."""
+    z = np.sqrt(3.0) - 2.0
+    c = np.moveaxis(c, axis, 0)
+    n = c.shape[0]
+    if n == 1:
+        return
+    c *= (1 - z) * (1 - 1 / z)
+    # causal initialization, mirror-symmetric extension (period 2n-2): exact geometric sum
+    k = np.arange(2 * n - 2)
+    idx = np.where(k < n, k, 2 * n - 2 - k)
+    zk = z ** k
+    c0 = np.tensordot(zk, c[idx], axes=(0, 0)) / (1 - z ** (2 * n - 2))
+    c[0] = c0
+    for i in range(1, n):
+        c[i] += z * c[i - 1]
+    # anti-causal initialization for the mirror boundary
+    c[n - 1] = (z / (z * z - 1)) * (c[n - 1] + z * c[n - 2])
+    for i in range(n - 2, -1, -1):
+        c[i] = z * (c[i + 1] - c[i])
+
+
+def _bspline3(t):
+    """Cubic B-spline kernel."""
+    t = np.abs(t)
+    return np.where(t < 1, 2 / 3 - t**2 + t**3 / 2, np.where(t < 2, (2 - t)**3 / 6, 0.0))
+
+
+def rotate(input, angle, axes=(1, 0), reshape=True):
+    """Rotate an array in the plane of two axes by angle (degrees), cubic B-spline interpolation.
+
+    Drop-in replacement of scipy.ndimage.rotate(input, angle, axes, reshape) with its defaults (order=3, mode='constant',
+    cval=0, prefilter=True): same output shape and centring, same rotation sense, values outside the input are 0.
+    Real and complex arrays, the output has the dtype of the input. Uses numpy only.
+    """
+    a = np.asarray(input)
+    axes = sorted([ax % a.ndim for ax in axes])
+    a_plane = np.moveaxis(a, axes, (-2, -1))
+    lead = a_plane.shape[:-2]
+    ny, nx = a_plane.shape[-2:]
+    planes = a_plane.reshape(-1, ny, nx).astype(np.complex128 if np.iscomplexobj(a) else np.float64)
+
+    if angle % 90 == 0:                                 # exact cos/sin for multiples of 90 degrees
+        q = int(angle // 90) % 4
+        c, s = [(1, 0), (0, 1), (-1, 0), (0, -1)][q]
+    else:
+        c, s = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+    rot = np.array([[c, s], [-s, c]], dtype=np.float64)
+    in_shape = np.array([ny, nx])
+    if reshape:
+        bounds = rot @ np.array([[0, 0, ny, ny], [0, nx, 0, nx]])
+        out_shape = (np.ptp(bounds, axis=1) + 0.5).astype(int)
+    else:
+        out_shape = in_shape.copy()
+    offset = (in_shape - 1) / 2 - rot @ ((out_shape - 1) / 2)
+
+    # input coordinates of every output pixel
+    oy, ox = np.meshgrid(np.arange(out_shape[0]), np.arange(out_shape[1]), indexing='ij')
+    yi = rot[0, 0] * oy + rot[0, 1] * ox + offset[0]
+    xi = rot[1, 0] * oy + rot[1, 1] * ox + offset[1]
+    eps = 1e-9
+    inside = (yi >= -eps) & (yi <= ny - 1 + eps) & (xi >= -eps) & (xi <= nx - 1 + eps)
+    yi, xi = yi[inside], xi[inside]
+
+    _spline3_prefilter_1d(planes, 1)
+    _spline3_prefilter_1d(planes, 2)
+
+    def mirror(i, n):                                   # mirror boundary index (d c b | a b c d | c b a)
+        """Index of a mirror-symmetric boundary extension (d c b | a b c d | c b a) for an axis of length n."""
+        if n == 1:
+            return np.zeros_like(i)
+        p = 2 * n - 2
+        i = np.mod(i, p)
+        return np.where(i < n, i, p - i)
+
+    y0 = np.floor(yi).astype(int) - 1
+    x0 = np.floor(xi).astype(int) - 1
+    vals = np.zeros((planes.shape[0], yi.size), dtype=planes.dtype)
+    for dyk in range(4):
+        iy = y0 + dyk
+        wy = _bspline3(yi - iy)
+        iy = mirror(iy, ny)
+        for dxk in range(4):
+            ix = x0 + dxk
+            w = wy * _bspline3(xi - ix)
+            vals += w * planes[:, iy, mirror(ix, nx)]
+
+    out = np.zeros((planes.shape[0], out_shape[0] * out_shape[1]), dtype=planes.dtype)
+    out[:, inside.ravel()] = vals
+    out = out.reshape(*lead, out_shape[0], out_shape[1])
+    return np.moveaxis(out, (-2, -1), axes).astype(a.dtype, copy=False)

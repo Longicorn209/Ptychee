@@ -47,7 +47,7 @@ Units:
     scan_step    : Angstrom / pixel
     defocus      : Angstrom
     Voltage      : kV
-    aperture_radius / center_dx / center_dy : detector pixels
+    aperture_radius / center_dx / center_dy : detector pixels (0-based array indices, as given by PACBED_identify)
 """
 
 import numpy as np
@@ -81,11 +81,12 @@ def _detector_to_scan_frame(xi, yj, theta_r, scan_flip):
 def _bf_mask(dy, dx, center_dy, center_dx, aperture_radius, inner_radius, outer_radius):
     """Detector pixels that take part in the summation (annular ROI)."""
     jj_g, ii_g = np.meshgrid(np.arange(dy), np.arange(dx), indexing='ij')
-    rr_g = np.sqrt((jj_g + 1 - center_dy) ** 2 + (ii_g + 1 - center_dx) ** 2)
+    rr_g = np.sqrt((jj_g - center_dy) ** 2 + (ii_g - center_dx) ** 2)
     return (inner_radius * aperture_radius < rr_g) & (rr_g < outer_radius * aperture_radius)
 
 
 def _progress_line(name, counter, total, start_time, time_i0):
+    """Text of the progress bar (percentage, speed, elapsed and remaining time) for counter/total steps."""
     time_is = max(time.time() - time_i0, 1e-6)
     speed = 1 / time_is
     process = min(counter / total * 100, 100)
@@ -102,6 +103,7 @@ def _progress_line(name, counter, total, start_time, time_i0):
 
 
 def _normalize_ctf_mode(ctf_correction):
+    """Validate ctf_correction and return None (no CTF correction, tcBF), 'pre' or 'post'."""
     if ctf_correction in (None, False, 'none', 'None'):
         return None
     if ctf_correction in ('pre', 'post'):
@@ -149,6 +151,7 @@ _ORDER_NAMES = {
 
 
 def _names_up_to_order(order):
+    """Names of the aberration coefficients fitted up to fit_order (1, 2 or 3)."""
     if order not in (1, 2, 3):
         raise ValueError('fit_order must be 1, 2 or 3')
     names = []
@@ -205,6 +208,7 @@ def aberration_summary(coeffs):
 
 
 def _log_coeffs(coeffs, title='Aberrations'):
+    """Log the defocus and every non-zero aberration coefficient of a coefficient dict under a title."""
     print_and_log(f'{title}:')
     for k, v in aberration_summary(coeffs).items():
         if k.startswith('defocus') or v != 0.0:
@@ -228,6 +232,7 @@ def aberration_function_map(coeffs, Voltage, alpha, n=129):
 #                 Aberration fit from the parallax (shift map)
 # =====================================================================
 def _tukey(n, a=0.5):
+    """Tukey (tapered cosine) window of length n with taper fraction a."""
     if n < 2:
         return np.ones(n)
     x = np.linspace(0, 1, n)
@@ -454,7 +459,7 @@ def fit_aberrations(data_4D,
     R = aperture_radius
 
     jj_g, ii_g = np.meshgrid(np.arange(dy), np.arange(dx), indexing='ij')
-    yj_g, xi_g = jj_g + 1 - center_dy, ii_g + 1 - center_dx
+    yj_g, xi_g = jj_g - center_dy, ii_g - center_dx
     sel = np.hypot(yj_g, xi_g) < fit_radius * R
     jj, ii = jj_g[sel], ii_g[sel]
     tx, ty = _detector_to_scan_frame(xi_g[sel].astype(float), yj_g[sel].astype(float), theta_r, scan_flip)
@@ -633,6 +638,12 @@ def fit_aberrations(data_4D,
 def _resolve_coefficients(aberrations, defocus, defocus_override, fit_options,
                           data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan_flip,
                           aperture_radius, center_dx, center_dy):
+    """Aberration coefficients used by acBF.
+
+    aberrations=None: defocus only; 'fit': fitted from the BF shift map by fit_aberrations (defocus is the initial
+    guess, fit_options are passed on); dict: the given coefficients. defocus_override, when given, replaces the defocus
+    term. Returns a validated dict of coefficients.
+    """
     if aberrations is None:
         if defocus is None and defocus_override is None:
             raise ValueError('defocus must be given when aberrations is None')
@@ -752,6 +763,7 @@ def _pctf_bracket(tx, ty, grid, act, k0, sc, R2):
 
 
 def _shift_kernel(grid, x_shift, y_shift):
+    """Fourier-space phase ramp that shifts an image by (y_shift, x_shift) pixels on the frequency grid of grid."""
     return np.exp(-2j * np.pi * grid['fyy'] * y_shift)[:, None] * np.exp(-2j * np.pi * grid['fxx'] * x_shift)[None, :]
 
 
@@ -862,7 +874,7 @@ def acBF(data_4D,
     mask = _bf_mask(dy, dx, center_dy, center_dx, R, inner_radius, outer_radius)
     jj_idx, ii_idx = np.nonzero(mask)
     total = max(len(jj_idx), 1)
-    tx_all, ty_all = _detector_to_scan_frame(ii_idx + 1 - center_dx, jj_idx + 1 - center_dy, theta_r, scan_flip)
+    tx_all, ty_all = _detector_to_scan_frame(ii_idx - center_dx, jj_idx - center_dy, theta_r, scan_flip)
     if only_defocus:
         shift_const = alpha * df_eff / (R * scan_step)   # image shift (scan pixels) = shift_const * detector pixel coordinate
         shx_all, shy_all = tx_all * shift_const, ty_all * shift_const

@@ -7,10 +7,7 @@ Description: "iterative ptychogrphay"
 import numpy as np
 import time
 
-import matplotlib.pyplot as plt
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 
-from skimage.restoration import unwrap_phase
 
 import torch
 from torch.fft import fft2, ifft2, fftn, ifftn, fftshift, ifftshift, fftfreq
@@ -19,12 +16,17 @@ import torch.nn.functional as F
 
 
 from .utils import print_and_log, log_to_file, get_subplot_grid, RGB_Complex_Plot, calculate_wavelength, Chi_defocus
+from .output import initial_probe_plot, initial_probe_mixstates_plot, position_cluster_plot, interrupted_error_plot
 
 
 
 
 
 def calculate_iterPtycho_move(reciprocalSpace_pixel_size, scan_step, data_shape):
+    """Scan step in units of real-space (object) pixels.
+
+    The real-space pixel size is 1/(reciprocalSpace_pixel_size*dx). Returns scan_step / real-space pixel size.
+    """
     
     dx = data_shape[3]
 
@@ -39,6 +41,11 @@ def calculate_iterPtycho_move(reciprocalSpace_pixel_size, scan_step, data_shape)
 
 
 def initialize_iterPtycho_patch_position(data_shape, scan_rotation_angle, scan_flip, ptycho_move, Obj_pad):
+    """Initial scan positions in object pixels.
+
+    The scan grid (sy, sx) is rotated by scan_rotation_angle (degrees), optionally flipped, scaled by ptycho_move and
+    shifted by Obj_pad. Returns posset (sy*sx, 5): [scan row, scan column, object y, object x, position index].
+    """
 
     sy, sx, *_ = data_shape
 
@@ -70,19 +77,29 @@ def initialize_iterPtycho_patch_position(data_shape, scan_rotation_angle, scan_f
 
 
 
-def initialize_iterPtycho_probe(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, show_probe0=False):
+def initialize_iterPtycho_probe(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, show_probe0=False, show_results=None):
+    """Initial probe from the PACBED: aperture times defocus phase.
+
+    The aperture is the BF disk of paCBED (threshold 0.5), centred on the disk centroid, with the defocus phase chi
+    (defocus in Å) about the same centre, scaled to the mean amplitude of the PACBED, and transformed to real space.
+    Returns probe0 (dy, dx) and k_theta (dy, dx), the scattering angles of the propagator grid (centred at dy/2, dx/2).
+    """
 
     dy, dx = paCBED.shape
 
-    chi, k_theta = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus)
+    _, k_theta = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus)     # k grid of the propagator (centred at dy/2, dx/2)
 
     Ronchi_norm = (paCBED - np.amin(paCBED)) / np.ptp(paCBED)
     BFdisk = np.ones(Ronchi_norm.shape) * (Ronchi_norm > 0.5)
     # ApeFunc = BFdisk * np.exp(-1j*chi) * np.mean(np.sqrt(paCBED))
 
+    # the aperture and its defocus phase are centred on the measured BF disk (as PACBED_identify finds it)
     radius = np.sqrt(np.sum(BFdisk) / np.pi)
     qy, qx = np.ogrid[:dy, :dx]
-    Aperture = ((qy - (dy - 1) / 2)**2 + (qx - (dx - 1) / 2)**2 <= radius**2).astype(np.float32)
+    center_y = np.sum(BFdisk * qy) / np.sum(BFdisk)
+    center_x = np.sum(BFdisk * qx) / np.sum(BFdisk)
+    chi, _ = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus, yc=center_y, xc=center_x)
+    Aperture = ((qy - center_y)**2 + (qx - center_x)**2 <= radius**2).astype(np.float32)
     ApeFunc = Aperture * np.exp(-1j * chi) / np.mean(Aperture) * np.mean(np.sqrt(paCBED))
 
     # ApeFunc = Aperture * np.exp(-1j * chi) / np.sum(Aperture) * np.sqrt(np.sum(paCBED))
@@ -93,37 +110,24 @@ def initialize_iterPtycho_probe(paCBED, reciprocalSpace_pixel_size, Voltage, def
     probe0 = np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(ApeFunc)))
 
     if show_probe0:
-
-        fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-
-        im1 = axes[0].imshow(np.abs(probe0), cmap='gray')
-        axes[0].set_title('Amplitude Prb0')
-        axes[0].set_xticks([])
-        axes[0].set_yticks([])
-
-        divider1 = make_axes_locatable(axes[0])
-        cax1 = divider1.append_axes("right", size="5%", pad=0.2)
-        fig.colorbar(im1, cax=cax1)
-
-        im2 = axes[1].imshow(np.angle(probe0), cmap='jet')
-        axes[1].set_title('Phase Prb0')
-        axes[1].set_xticks([])
-        axes[1].set_yticks([])
-
-        divider2 = make_axes_locatable(axes[1])
-        cax2 = divider2.append_axes("right", size="5%", pad=0.2)
-        fig.colorbar(im2, cax=cax2)
-
-        plt.tight_layout()
-        plt.show()
+        initial_probe_plot(probe0, show_results=show_results)
 
     return probe0, k_theta
 
 
 
-def initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, n_state, gene_mode='Hermite', show_probe_mixstates=False):
+def initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, n_state, gene_mode='Hermite', show_probe_mixstates=False, show_results=None):
+    """Initial mixed-state probe: probe0 and higher modes generated from it.
+
+    The states beyond the first are probe0 multiplied by Hermite-Gaussian (gene_mode='Hermite') or Laguerre-Gaussian
+    (gene_mode='Laguerre') functions, damped with the mode order and sorted by decreasing intensity. n_state: number of probe states.
+    Returns proben (n_state, dy, dx) and k_theta.
+    """
     print_and_log('')
     print_and_log(f'############### Probe Mixstates Parameters ###############')
+
+    if gene_mode not in ('Hermite', 'Laguerre'):
+        raise ValueError("gene_mode must be 'Hermite' or 'Laguerre'")
 
     probe0, k_theta = initialize_iterPtycho_probe(paCBED, reciprocalSpace_pixel_size, Voltage, defocus)
 
@@ -150,15 +154,12 @@ def initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Vo
     
     proben = np.zeros((n_state, dy, dx), dtype=np.complex64)
 
-    if gene_mode == 'linear':
-        for i in range(n_state):
-            proben[i] = (1-i/n_state)*probe0
-
-    elif gene_mode == 'Hermite':
+    if gene_mode == 'Hermite':
         X = xx/w
         Y = yy/w
 
         def hermiteH(n, x):
+            """Physicists' Hermite polynomial H_n(x) by recursion."""
             if n == 0:
                 return np.ones(len(x))
             elif n == 1:
@@ -184,6 +185,7 @@ def initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Vo
         theta = np.arctan2(Y_grid, X_grid)
 
         def laguerre(n, k, x):
+            """Generalized Laguerre polynomial L_n^k(x) by recursion."""
             if n == 0:
                 return np.ones_like(x)
             elif n == 1:
@@ -199,43 +201,13 @@ def initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Vo
             angular = np.cos(l*theta)
             proben[i] = radial*angular*probe0 / ((p+1)**2*(l+1)**2)
 
-            intensities = np.sum(np.abs(proben)**2, axis=(-2, -1))
-            intensities_order = np.argsort(intensities)[::-1]
-            proben = proben[intensities_order]
+        intensities = np.sum(np.abs(proben)**2, axis=(-2, -1))
+        intensities_order = np.argsort(intensities)[::-1]
+        proben = proben[intensities_order]
 
 
     if show_probe_mixstates == True:
-
-        probe_shown_rows, probe_shown_cols = get_subplot_grid(n_state)
-
-        energy_n = np.sum(np.abs(proben)**2, axis=(1,2))
-        for i in range(n_state):
-            print('  energy of '+str(i+1)+'th probe mode after: '+str(energy_n[i]))
-            energy_pp = energy_n[i]/np.sum(energy_n)*100
-            plt.subplot(probe_shown_rows, probe_shown_cols, i+1)
-            RGB_Complex_Plot(proben[i])
-            plt.title('energy proportion: {:^3.0f}%'.format(energy_pp))
-        plt.show()
-
-        for i in range(n_state):
-            energy_pp = energy_n[i]/np.sum(energy_n)*100
-            plt.subplot(probe_shown_rows, probe_shown_cols, i+1)
-            plt.imshow(np.abs(proben[i]), cmap='gray')
-            plt.title('Amplitude of '+str(i+1)+'th probe\nenergy proportion: {:^3.0f}%'.format(energy_pp))
-            plt.xticks([])
-            plt.yticks([])
-            plt.colorbar()
-        plt.show()
-
-        for i in range(n_state):
-            energy_pp = energy_n[i]/np.sum(energy_n)*100
-            plt.subplot(probe_shown_rows, probe_shown_cols, i+1)
-            plt.imshow(np.angle(proben[i]), cmap='jet')
-            plt.title('Phase of '+str(i+1)+'th probe\nenergy proportion: {:^3.0f}%'.format(energy_pp))
-            plt.xticks([])
-            plt.yticks([])
-            plt.colorbar()
-        plt.show()
+        initial_probe_mixstates_plot(proben, show_results=show_results)
 
     print_and_log(f'Probe States: {n_state}')
     print_and_log(f'Probe Generation Mode: {gene_mode}')
@@ -246,6 +218,10 @@ def initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Vo
 
 
 def inialize_iterPtycho_object_multislice(data_shape, posset, n_slice, Obj_pad):
+    """Initial multislice object of ones, large enough for all scan positions plus the probe size and 2*Obj_pad.
+
+    Returns objectn (n_slice, Oy, Ox).
+    """
     *_ , dy, dx = data_shape
 
     print_and_log('')
@@ -261,7 +237,87 @@ def inialize_iterPtycho_object_multislice(data_shape, posset, n_slice, Obj_pad):
 
 
 
+def initialize_iterPtycho_object_mixstates(objectn, n_object_state, occupancy=None, init_noise=1e-2, seed=0):
+    """Mixed-state object (Thibault & Menzel, Nature 494, 68 (2013)), with fixed occupancies as in PtyRAD.
+
+    The measured intensity is the incoherent sum over all object states l and probe states k:
+        I = sum_l w_l sum_k |F[ multislice(P_k, O_l) ]|^2,   sum_l w_l = 1
+    Every object state O_l is a full multislice stack. The occupancies w_l are fixed during the reconstruction.
+    objectn  : (n_slice, Oy, Ox) single-state object
+    occupancy: None = uniform, or a list / array of n_object_state non-negative numbers (normalized to sum 1)
+    init_noise: rad, std of a random phase added to the states beyond the first; identical states would receive
+                identical updates and never separate, so their symmetry has to be broken.
+    Returns objectn (n_object_state, n_slice, Oy, Ox) and the occupancies (n_object_state,).
+    """
+    if occupancy is None:
+        occupancy = np.ones(n_object_state)
+    occupancy = np.asarray(occupancy, dtype=np.float64).ravel()
+    if len(occupancy) != n_object_state:
+        raise ValueError(f'object_state_occupancy has {len(occupancy)} entries but n_object_state = {n_object_state}')
+    if np.any(occupancy < 0) or occupancy.sum() <= 0:
+        raise ValueError('object_state_occupancy must be non-negative and not all zero')
+    occupancy = occupancy / occupancy.sum()
+
+    objectn = np.repeat(objectn[None].astype(np.complex64), n_object_state, axis=0)
+    if n_object_state > 1:
+        rng = np.random.default_rng(seed)
+        noise_phase = init_noise * rng.standard_normal(objectn[1:].shape)
+        objectn[1:] = objectn[1:] * np.exp(1j * noise_phase)
+
+        print_and_log('')
+        print_and_log(f'############## Object Mixstates Parameters ###############')
+        print_and_log(f'Object States: {n_object_state}')
+        print_and_log(f'Object State Occupancies: {np.round(occupancy, 4).tolist()}')
+        print_and_log(f'Object State Initial Phase Noise: {init_noise} rad')
+
+    return objectn, occupancy.astype(np.float32)
+
+
+
+def object_states_constraint(objectn, occupancy, n_done, start_iteration, init_noise=1e-2, coupling=0):
+    """Schedule and coupling of the mixed-state object (objectn (M,n_slice,Oy,Ox)), applied after every iteration.
+
+    n_done < start_iteration : the states are replaced by their occupancy-weighted mean, so the reconstruction is the
+                               single-state one (probe, positions and propagator converge on a non-degenerate model first).
+    n_done == start_iteration: the states are separated by a random phase of std init_noise on the states beyond the first.
+    coupling > 0             : amplitude and phase of every state are pulled towards their occupancy-weighted means
+                                   |O_l| <- |O_l| - coupling * (|O_l| - sum_l w_l |O_l|)
+                                   phi_l <- phi_l - coupling * wrap(phi_l - arg(sum_l w_l O_l))
+                               (similar in spirit to the object-mode similarity loss of PtyRAD), which suppresses states
+                               splitting the noise or the lattice between them, so that only variations supported by the
+                               data survive. Amplitude and phase are pulled separately: pulling the complex values towards
+                               their complex mean would also lower the amplitude wherever the phases of the states differ.
+    """
+    w = occupancy.view(-1, 1, 1, 1)
+    if n_done < start_iteration:
+        return (w * objectn).sum(dim=0, keepdim=True).expand_as(objectn).clone()
+    if n_done == start_iteration:
+        objectn = objectn.clone()
+        objectn[1:] = objectn[1:] * torch.exp(1j * init_noise * torch.randn(objectn[1:].shape, device=objectn.device))
+    if coupling > 0:
+        amp = objectn.abs()
+        amp = amp - coupling * (amp - (w * amp).sum(dim=0, keepdim=True))
+        dphi = (objectn * (w * objectn).sum(dim=0, keepdim=True).conj()).angle()      # phi_l - mean phase, wrapped
+        objectn = amp * torch.exp(1j * (objectn.angle() - coupling * dphi))
+    return objectn
+
+
+def sort_probe_states(proben, keep_first=False):
+    """Sort the probe states by energy, strongest first.
+    keep_first=True (OPR running): state 0 carries the OPR variation and stays in place, only states 1.. are sorted,
+    otherwise near-equal state energies make the OPR variation jump between states from one iteration to the next.
+    """
+    intensities = proben.abs().pow(2).sum(dim=(-2, -1))
+    if keep_first:
+        intensities_order = torch.cat([torch.zeros(1, dtype=torch.long, device=proben.device),
+                                       torch.argsort(intensities[1:], descending=True) + 1])
+    else:
+        intensities_order = torch.argsort(intensities, descending=True)
+    return proben[intensities_order]
+
+
 def probe_orthogonalization(proben, n_state, device):
+    """Orthogonalize the probe states by diagonalizing their Gram matrix P* P (eigenvectors applied to the states)."""
     # compute upper half of P* @ P
     pairwise_dot_product = torch.zeros((n_state, n_state), dtype=torch.complex64, device=device)
 
@@ -276,6 +332,14 @@ def probe_orthogonalization(proben, n_state, device):
 
 
 def build_pupil_phase_basis(dy, dx, NA, r_mask, device):
+    """Aberration basis of the pupil phase up to 5th order, chi = 2pi/lambda * sum_n C_n * basis_n (Krivanek notation).
+
+    rho is the scattering angle (rad, NA at the aperture edge r_mask), theta the azimuth. Every term carries the
+    conventional prefactor 1/(order+1), so the fitted coefficients are the usual aberration coefficients
+    (C1 defocus, A1 two-fold astigmatism, B2 axial coma, A2 three-fold astigmatism, C3 spherical, ...);
+    suffix _a: cos (x) component, _b: sin (y) component.
+    Returns basis (21,dy,dx) and the aperture mask (dy,dx).
+    """
     y, x = torch.meshgrid(
         torch.linspace(-dy//2, dy//2-1, dy, device=device),
         torch.linspace(-dx//2, dx//2-1, dx, device=device),
@@ -290,54 +354,115 @@ def build_pupil_phase_basis(dy, dx, NA, r_mask, device):
 
     basis.append(torch.ones_like(rho))  # Piston
 
-    basis.append( rho * torch.cos(theta))  # Tilt X
-    basis.append( rho * torch.sin(theta))  # Tilt Y
+    basis.append( rho * torch.cos(theta))  # Image shift x
+    basis.append( rho * torch.sin(theta))  # Image shift y
 
-    basis.append(rho**2 * torch.cos(2*theta))      # Astigmatism 0°
-    basis.append(0.5 * rho**2)                     # Defocus 1/2
-    basis.append(rho**2 * torch.sin(2*theta))      # Astigmatism 45°
+    basis.append(0.5 * rho**2 * torch.cos(2*theta))   # A1_a
+    basis.append(0.5 * rho**2)                        # C1
+    basis.append(0.5 * rho**2 * torch.sin(2*theta))   # A1_b
 
-    basis.append((1/3) * rho**3 * torch.sin(3*theta)) # Trefoil X
-    basis.append((1/3) * rho**3 * torch.sin(theta))   # Coma X
-    basis.append((1/3) * rho**3 * torch.cos(theta))   # Coma Y
-    basis.append((1/3) * rho**3 * torch.cos(3*theta)) # Trefoil Y
+    basis.append((1/3) * rho**3 * torch.sin(3*theta)) # A2_b
+    basis.append((1/3) * rho**3 * torch.sin(theta))   # B2_b
+    basis.append((1/3) * rho**3 * torch.cos(theta))   # B2_a
+    basis.append((1/3) * rho**3 * torch.cos(3*theta)) # A2_a
 
-    basis.append((1/4) * rho**4 * torch.sin(4*theta))  # Quadrafoil 0°
-    basis.append((1/4) * rho**4 * torch.sin(2*theta))  # Secondary Astig 45°
-    basis.append((1/4) * rho**4)                        # Primary Spherical
-    basis.append((1/4) * rho**4 * torch.cos(2*theta))  # Secondary Astig 0°
-    basis.append((1/4) * rho**4 * torch.cos(4*theta))  # Quadrafoil 45°
+    basis.append((1/4) * rho**4 * torch.sin(4*theta))  # A3_b
+    basis.append((1/4) * rho**4 * torch.sin(2*theta))  # S3_b
+    basis.append((1/4) * rho**4)                        # C3
+    basis.append((1/4) * rho**4 * torch.cos(2*theta))  # S3_a
+    basis.append((1/4) * rho**4 * torch.cos(4*theta))  # A3_a
 
-    basis.append((1/5) * rho**5 * torch.sin(5*theta))  # Pentafoil 45°
-    basis.append((1/5) * rho**5 * torch.sin(3*theta))  # Secondary Trefoil Y
-    basis.append((1/5) * rho**5 * torch.sin(theta))    # Secondary Coma Y
-    basis.append((1/5) * rho**5 * torch.cos(theta))    # Secondary Coma X
-    basis.append((1/5) * rho**5 * torch.cos(3*theta))  # Secondary Trefoil X
-    basis.append((1/5) * rho**5 * torch.cos(5*theta))  # Pentafoil 0°
+    basis.append((1/5) * rho**5 * torch.sin(5*theta))  # A4_b
+    basis.append((1/5) * rho**5 * torch.sin(3*theta))  # D4_b
+    basis.append((1/5) * rho**5 * torch.sin(theta))    # B4_b
+    basis.append((1/5) * rho**5 * torch.cos(theta))    # B4_a
+    basis.append((1/5) * rho**5 * torch.cos(3*theta))  # D4_a
+    basis.append((1/5) * rho**5 * torch.cos(5*theta))  # A4_a
 
     basis = torch.stack(basis, dim=0)
     return basis, mask
 
 
 
-def fit_probe_with_aberration(probe, wavelength, basis, mask, device):
+def unwrap_phase_masked(phase, mask, max_iter=2000, tol=1e-10):
+    """2D phase unwrapping inside a mask by unweighted least squares (Ghiglia & Romero, JOSA A 11, 107 (1994)).
 
+    The unwrapped phase u minimizes sum over neighbouring pixel pairs inside the mask of
+    (u_i - u_j - wrap(phi_i - phi_j))^2, i.e. its gradient matches the wrapped phase differences. The normal equations
+    (a Poisson equation with Neumann boundaries at the mask edge) are solved matrix-free by conjugate gradients in
+    float64, so the result is deterministic. The result is then made congruent with the input (u + wrap(phi - u)),
+    i.e. it equals phi + 2*pi*k wherever the least-squares solution is within pi of the true phase.
+    phase: (dy,dx) wrapped phase (tensor or array); mask: (dy,dx) bool. Returns a float64 numpy array, 0 outside the mask.
+    """
+    phi = torch.as_tensor(np.asarray(phase.cpu() if torch.is_tensor(phase) else phase), dtype=torch.float64)
+    m = torch.as_tensor(np.asarray(mask.cpu() if torch.is_tensor(mask) else mask), dtype=torch.float64)
+    wrap = lambda a: torch.remainder(a + torch.pi, 2 * torch.pi) - torch.pi
+    mx = m[:, 1:] * m[:, :-1]                            # valid horizontal pairs
+    my = m[1:, :] * m[:-1, :]                            # valid vertical pairs
+
+    def div(gx, gy):                                     # D^T applied to pair differences
+        """Transpose D^T of the forward differences applied to x and y pair values."""
+        out = torch.zeros_like(phi)
+        out[:, 1:] += gx
+        out[:, :-1] -= gx
+        out[1:, :] += gy
+        out[:-1, :] -= gy
+        return out
+
+    def laplace(u):                                      # D^T D u restricted to the valid pairs
+        """D^T D u restricted to the pixel pairs inside the mask (masked Neumann Laplacian)."""
+        return div((u[:, 1:] - u[:, :-1]) * mx, (u[1:, :] - u[:-1, :]) * my)
+
+    b = div(wrap(phi[:, 1:] - phi[:, :-1]) * mx, wrap(phi[1:, :] - phi[:-1, :]) * my)
+    u = torch.zeros_like(phi)
+    r = b.clone()
+    p = r.clone()
+    rr = (r * r).sum()
+    rr0 = rr.clamp_min(1e-300)
+    for _ in range(max_iter):
+        if rr <= tol * rr0:
+            break
+        Ap = laplace(p)
+        alpha = rr / (p * Ap).sum().clamp_min(1e-300)
+        u += alpha * p
+        r -= alpha * Ap
+        rr_new = (r * r).sum()
+        p = r + (rr_new / rr) * p
+        rr = rr_new
+
+    inside = m > 0
+    u = u + torch.angle(torch.exp(1j * (phi - u)[inside]).mean())   # constant offset (free in least squares)
+    u = u + wrap(phi - u)                                # congruent with the measured wrapped phase
+    return (u * m).numpy()
+
+
+def fit_probe_with_aberration(probe, wavelength, basis, mask, device):
+    """Fit the pupil phase of a probe state with the aberration basis and rebuild the probe from the fit.
+
+    probe: (dy,dx) probe in real space. The pupil phase is unwrapped inside the aperture only (unwrap_phase_masked,
+    so the aperture edge does not introduce artificial jumps), and fitted by weighted least squares with the pupil
+    amplitude as weight (pixels with little intensity have an unreliable phase). The basis columns are normalized
+    before the solve and the solve runs in float64, which makes it well conditioned and reproducible (the raw
+    columns span ~10 orders of magnitude). The fitted probe keeps the measured pupil amplitude and replaces the
+    pupil phase by the fitted aberration phase.
+    Returns a dict: 'probe_fit', 'phi_fit', 'coeff_phase_rad', 'coeff_wavefront_m' (in the unit of wavelength, Å),
+    'mask', 'aberration_names', 'aberration_symbols'.
+    """
     pupil = torch.fft.fftshift(torch.fft.ifft2(torch.fft.ifftshift(probe)))
     amp = torch.abs(pupil)
     phase = torch.angle(pupil)
 
-    phase_unwrap = torch.tensor(
-        unwrap_phase((phase*mask).cpu().numpy()),
-        dtype=torch.float32, device=device)
+    mask_np = mask.cpu().numpy()
+    phase_unwrap = unwrap_phase_masked(phase, mask_np)
 
-
-    B = basis.view(basis.shape[0], -1).T
-    y = phase_unwrap.flatten()
-    M = mask.flatten()
-    B_mask = B[M]
-    y_mask = y[M]
-
-    coeff_phase = -torch.linalg.lstsq(B_mask, y_mask).solution  # rad
+    B = basis.reshape(basis.shape[0], -1).T[mask.flatten()].cpu().double().numpy()     # (N_mask, n_basis)
+    y = phase_unwrap[mask_np].astype(np.float64)
+    w = amp[mask].cpu().double().numpy()
+    w = w / max(w.max(), 1e-30)
+    col_norm = np.sqrt((B**2).mean(axis=0))
+    col_norm[col_norm == 0] = 1
+    c_scaled = np.linalg.lstsq(B / col_norm * w[:, None], y * w, rcond=None)[0]
+    coeff_phase = -torch.from_numpy(c_scaled / col_norm).to(torch.float32).to(device)  # rad
 
     phi_fit = torch.sum(coeff_phase[:, None, None] * basis, dim=0)
     phi_fit[~mask] = 0.0
@@ -349,28 +474,28 @@ def fit_probe_with_aberration(probe, wavelength, basis, mask, device):
     aberrations_m = (wavelength / (2 * torch.pi)) * coeff_phase
 
     aberration_names = [
-        "Piston","Tilt X","Tilt Y",
-        "Astigmatism 0°","Defocus","Astigmatism 45°",
-        "Trefoil X","Coma X","Coma Y","Trefoil Y",
-        "Quadrafoil 0°","Secondary Astig 45°","Primary Spherical",
-        "Secondary Astig 0°","Quadrafoil 45°",
-        "Pentafoil 45°","Secondary Trefoil Y","Secondary Coma Y",
-        "Secondary Coma X","Secondary Trefoil X","Pentafoil 0°"
+        "Piston", "Image shift x", "Image shift y",
+        "Two-fold astigmatism a", "Defocus", "Two-fold astigmatism b",
+        "Three-fold astigmatism b", "Axial coma b", "Axial coma a", "Three-fold astigmatism a",
+        "Four-fold astigmatism b", "Star aberration b", "Spherical aberration",
+        "Star aberration a", "Four-fold astigmatism a",
+        "Five-fold astigmatism b", "Three-lobe aberration b", "4th-order axial coma b",
+        "4th-order axial coma a", "Three-lobe aberration a", "Five-fold astigmatism a"
     ]
 
     aberration_symbols = [
-        "C0","T_x", "T_y",
-        "A1_0", "C1", "A1_45",
-        "B2_X", "C3_1X", "C3_1Y", "B2_Y",
-        "A3_0", "A3_45s", "C3", "A3_45", "A4_0",
-        "A5_45", "B5_Y", "C5_1Y", "C5_1X", "B5_X", "A6_0"
-    ]   
+        "C0", "A0_a", "A0_b",
+        "A1_a", "C1", "A1_b",
+        "A2_b", "B2_b", "B2_a", "A2_a",
+        "A3_b", "S3_b", "C3", "S3_a", "A3_a",
+        "A4_b", "D4_b", "B4_b", "B4_a", "D4_a", "A4_a"
+    ]
 
     return {
         "probe_fit": probe_fit,
         "phi_fit": phi_fit,
         "coeff_phase_rad": coeff_phase,          # rad
-        "coeff_wavefront_m": aberrations_m,     # 米
+        "coeff_wavefront_m": aberrations_m,     # wavefront coefficients in the unit of the wavelength (Å)
         "mask": mask,
         "aberration_names": aberration_names,
         "aberration_symbols": aberration_symbols,
@@ -378,6 +503,7 @@ def fit_probe_with_aberration(probe, wavelength, basis, mask, device):
 
 
 def apply_probe_support_mask(proben_GPU, mask):
+    """Probe support constraint: multiply the probe states in Fourier space (aperture plane) by mask."""
 
     proben_ape_GPU = fftshift(fft2(ifftshift(proben_GPU, dim=(1, 2)), dim=(1, 2)), dim=(1, 2))
     proben_ape_GPU *= mask
@@ -385,7 +511,13 @@ def apply_probe_support_mask(proben_GPU, mask):
     return fftshift(ifft2(ifftshift(proben_ape_GPU, dim=(1, 2)), dim=(1, 2)), dim=(1, 2))
 
 
-def scan_position_clustering(posset_GPU, n_block, device, plot_cluster=False, mode='BKD'):
+def scan_position_clustering(posset_GPU, n_block, device, plot_cluster=False, mode='BKD', show_results=None):
+    """Split the scan positions into n_block spatially compact blocks for the block-wise update.
+
+    mode: 'Morton' (Z-order curve), 'kmean' (k-means of the positions) or 'BKD' (balanced k-d tree: recursive median
+    splits along the longer axis, equal block sizes). plot_cluster shows the blocks.
+    Returns a list of n_block tensors of posset rows.
+    """
 
     if mode == 'Morton':        
         # Morton order spatial cluster
@@ -450,6 +582,7 @@ def scan_position_clustering(posset_GPU, n_block, device, plot_cluster=False, mo
         n_block = min(n_block, N_pos) 
         spatial_blocks = [] 
         def split_block(indices, n_parts): 
+            """Recursively split the positions `indices` into n_parts balanced blocks along their longer axis."""
             n_points = indices.numel() 
             if n_parts == 1: 
                 spatial_blocks.append(posset_GPU[indices]) 
@@ -472,23 +605,17 @@ def scan_position_clustering(posset_GPU, n_block, device, plot_cluster=False, mo
 
     if plot_cluster:
         # plot scan positions clustering
-        print('real n_block: '+str(len(spatial_blocks)))
-        plt.figure(figsize=(8, 8))
-        for cluster_id, block in enumerate(spatial_blocks):
-            block_cpu = block[:, 2:4].cpu().numpy()
-            plt.scatter(block_cpu[:, 1], block_cpu[:, 0], s=3, label=f'Cluster {cluster_id}')
-        plt.gca().invert_yaxis()
-        plt.xlabel('X')
-        plt.ylabel('Y')
-        plt.title(f'Spatial Clustering: {n_block} Blocks')
-        plt.tight_layout()
-        plt.show()
+        position_cluster_plot(spatial_blocks, n_block, show_results=show_results)
 
     return spatial_blocks
 
 
 
 def l2_fft_constraint(object_GPU, n_slice, l2_lambdaTikhonov):
+    """Tikhonov (L2 gradient) regularization of every object slice in Fourier space.
+
+    The Fourier modulus is divided by 1 + l2_lambdaTikhonov*|k|^2 (discrete Laplacian symbol), the phase is kept.
+    """
     sy, sx = object_GPU.shape[-2:]
     ky = torch.fft.fftfreq(sy, d=1.0, device=object_GPU.device)
     kx = torch.fft.fftfreq(sx, d=1.0, device=object_GPU.device)
@@ -510,16 +637,24 @@ def l2_fft_constraint(object_GPU, n_slice, l2_lambdaTikhonov):
 
 
 def l1_fft_constraint(object_GPU, n_slice, l1_softThreshold):
+    """Soft threshold (L1 sparsity) of the Fourier modulus of every object slice.
+
+    The threshold is l1_softThreshold times the mean modulus of the non-zero frequencies; the zero frequency
+    (mean transmission) is not shrunk. The Fourier phase is kept.
+    """
     for sn in range(n_slice):
         objSlice = object_GPU[sn]
         objfft = fft2(objSlice)
         objfft_abs = objfft.abs()
 
-        objfft_abs_shift = torch.fft.fftshift(objfft_abs)
-        objfft_abs_shift[0,0] = 0
+        # soft threshold relative to the mean modulus of the non-zero frequencies; the zero frequency
+        # (mean transmission, index [0,0] of the unshifted FFT) is excluded from the mean and is not shrunk
+        dc = objfft_abs[0, 0].clone()
+        threshold = l1_softThreshold*(objfft_abs.sum() - dc)/max(objfft_abs.numel() - 1, 1)
 
-        objfft_abs -= l1_softThreshold*objfft_abs_shift.mean()
+        objfft_abs -= threshold
         objfft_abs[objfft_abs<=0] = 0
+        objfft_abs[0, 0] = dc
 
         objfft = objfft_abs*torch.exp(1j*objfft.angle())
         object_GPU[sn] = ifft2(objfft)
@@ -528,14 +663,26 @@ def l1_fft_constraint(object_GPU, n_slice, l1_softThreshold):
 
 
 
-def l0_fft_constraint(object_GPU, n_slice, l0_hardThreshold):
+def l0_fft_constraint(object_GPU, n_slice, l0_hardThreshold, keep_dc=False):
+    """Hard threshold (L0 sparsity) of the Fourier modulus of every object slice.
+
+    Frequencies with a modulus below l0_hardThreshold times the mean modulus are set to zero.
+    keep_dc: the zero frequency is excluded from the mean and never set to zero (used for the phase, whose mean is
+    arbitrary and may be small); False = original behaviour.
+    """
     for sn in range(n_slice):
         objSlice = object_GPU[sn]
         objfft = fft2(objSlice)
         objfft_abs = objfft.abs()
 
-        hardThreshold = l0_hardThreshold*objfft_abs.mean()
-        objfft_abs[objfft_abs<=hardThreshold] = 0
+        if keep_dc:
+            dc = objfft_abs[0, 0].clone()
+            hardThreshold = l0_hardThreshold*(objfft_abs.sum() - dc)/max(objfft_abs.numel() - 1, 1)
+            objfft_abs[objfft_abs<=hardThreshold] = 0
+            objfft_abs[0, 0] = dc
+        else:
+            hardThreshold = l0_hardThreshold*objfft_abs.mean()
+            objfft_abs[objfft_abs<=hardThreshold] = 0
 
         objfft = objfft_abs*torch.exp(1j*objfft.angle())
         object_GPU[sn] = ifft2(objfft)
@@ -562,7 +709,8 @@ def build_kz_filter(Oy, Ox, n_slice, kz_beta, device):
 
 
 def kz_constraint(object_GPU, Wz):
-    return ifftn(fftn(object_GPU)*Wz)
+    """object_GPU (..., n_slice, Oy, Ox): leading dims (object states) are filtered independently."""
+    return ifftn(fftn(object_GPU, dim=(-3, -2, -1))*Wz, dim=(-3, -2, -1))
 
 
 def build_zblur_kernel(zblur_std, slice_thickness, device, dtype):
@@ -575,20 +723,22 @@ def build_zblur_kernel(zblur_std, slice_thickness, device, dtype):
 
 
 def zblur_constraint(object_GPU, z_kernel):
-    n_slice = object_GPU.shape[0]
+    """object_GPU (..., n_slice, Oy, Ox): leading dims (object states) are blurred independently."""
+    *lead, n_slice, Oy, Ox = object_GPU.shape
     kernel_size = z_kernel.shape[-1]
     pad = kernel_size // 2
 
-    obj = object_GPU.permute(1, 2, 0).reshape(-1, 1, n_slice)
+    obj = object_GPU.movedim(-3, -1).reshape(-1, 1, n_slice)
     obj = F.pad(obj, (pad, pad), mode='replicate')
     obj = F.conv1d(obj, z_kernel)
 
-    object_GPU = obj.reshape(object_GPU.shape[1], object_GPU.shape[2], n_slice).permute(2, 0, 1)
+    object_GPU = obj.reshape(*lead, Oy, Ox, n_slice).movedim(-1, -3)
 
     return object_GPU
 
 
 def rh_constraint(object_GPU, n_slice, rh_hardThreshold=0):
+    """Positive phase constraint: phases of every object slice below rh_hardThreshold are set to 0, the amplitude is kept."""
     for sn in range(n_slice):
         objSlice = object_GPU[sn]
         objSlice_phase = objSlice.angle()
@@ -602,26 +752,67 @@ def rh_constraint(object_GPU, n_slice, rh_hardThreshold=0):
 
 
 def POA_constraint(object_GPU):
+    """Pure phase object approximation: set the object amplitude to 1, keep the phase."""
     return torch.exp(1j*object_GPU.angle())
 
 
 
 def FFT_phase0_offset(object_GPU, n_slice, FFT_phase_offset=0):
-    for sn in range(n_slice):
-        objSlice = object_GPU[sn]
-        objfft = torch.fft.fft2(objSlice)
-        objfft_phase = torch.angle(objfft)
+    """Add FFT_phase_offset (rad) to the phase of the zero frequency of the FFT of every object slice, other frequencies unchanged.
 
-        objfft_phase[0][0] += FFT_phase_offset
+    Applied once to the final object after the iterations (not a constraint inside the loop). Changing only the
+    zero-frequency (unscattered) component equals adding the constant mean(O) * (exp(i*FFT_phase_offset) - 1) to the slice.
+    object_GPU: (n_slice, Oy, Ox), n_slice is kept for compatibility.
+    """
+    mean = object_GPU.mean(dim=(-2, -1), keepdim=True)
+    return object_GPU + mean * (np.exp(1j * FFT_phase_offset) - 1)
 
-        objfft = torch.abs(objfft)*torch.exp(1j*objfft_phase)
-        object_GPU[sn] = torch.fft.ifft2(objfft)
 
-    return object_GPU
 
+def wrap_phase(phase):
+    """Wrap a phase (tensor) into [-pi, pi)."""
+    return torch.remainder(phase + torch.pi, 2 * torch.pi) - torch.pi
+
+
+
+def object_phase_step(object_slice, phase_slice, dObj):
+    """Apply a complex object step dObj through the amplitude / phase parameterization O = A exp(i phi).
+
+    Chain rule: dO = exp(i phi) dA + i O dphi, so the gradient with respect to the real parameters is
+      dA = Re(dObj exp(-i phi)),   dphi = A Im(dObj exp(-i phi)) / mean(A^2) = Im(dObj conj(O)) / mean(A^2)
+    The phase step is normalized by the mean of A^2 over the slice, so that for a unit-amplitude object it equals the
+    phase of the complex step to first order; where the amplitude is small the phase moves slowly instead of jumping.
+    The phase phi is accumulated directly and never wrapped into +-pi.
+    object_slice, phase_slice, dObj: (..., Oy, Ox). Returns the new object and phase.
+    """
+    amp = object_slice.abs()
+    w = dObj * torch.exp(-1j * phase_slice)
+    phase_slice = phase_slice + amp * w.imag / amp.pow(2).mean(dim=(-2, -1), keepdim=True).clamp_min(1e-12)
+    amp = (amp + w.real).clamp_min(0)
+    return amp * torch.exp(1j * phase_slice), phase_slice
+
+
+
+def sync_object_phase(object_GPU, object_phase):
+    """Unwrapped phase congruent with the complex object after a complex-valued constraint: the branch closest to the
+    previous unwrapped phase, object_phase + wrap(angle(O) - object_phase)."""
+    return object_phase + wrap_phase(object_GPU.angle() - object_phase)
+
+
+
+def log_object(object_GPU, object_phase, amp_min=1e-3):
+    """log O = ln A + i*phi with the unwrapped phase phi (complex64), exp() of it is the object again.
+    amp_min: lower bound of the amplitude A, against ln(0)."""
+    return torch.complex(object_GPU.abs().clamp_min(amp_min).log(), object_phase)
 
 
 def build_adaptive_propagator(k_theta, theta_x, theta_y, slice_thickness, wavelength, dy, dx, device):
+    """Fresnel propagators of one slice for every scan position with a local tilt.
+
+    phase = -pi*dz/lambda * (theta^2 - 2*theta_x*tan(tilt_x) - 2*theta_y*tan(tilt_y)), theta = k_theta.
+    theta_x, theta_y: tilts (rad) per position; slice_thickness and wavelength in Å.
+    Returns (n_pos, dy, dx) complex propagators in unshifted FFT order.
+    """
     qy = torch.fft.fftshift(torch.fft.fftfreq(dy, device=device))
     qx = torch.fft.fftshift(torch.fft.fftfreq(dx, device=device))
     qya, qxa = torch.meshgrid(qy, qx, indexing='ij')
@@ -669,8 +860,10 @@ def amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, cal
         D_{n+1} = F^-1[ P * F[D_n * O_n]  +  i*(dphase/dp_j) * P * F[Prb_n * O_n] ]
         dPsi    = F[ D_{N-1} * O_{N-1} ]
         dA/dp_j = sum_states Re( conj(Psi) * dPsi ) / A
+    Prb_ms[n]  : (M,S,B,dy,dx) probe entering slice n, for all object states M and probe states S.
+    object_patches: (n_slice,M,1,B,dy,dx) object patches, object_patches[n] broadcasts against Prb_ms[n].
     i_dphase[j]: i*d(phase of P)/dp_j (B,dy,dx) for propagator parameters (tilt, thickness), None otherwise.
-    D_init[j]  : D_0 = dPrb_0/dp_j (S,B,dy,dx) for probe-side parameters (scan position), None otherwise.
+    D_init[j]  : D_0 = dPrb_0/dp_j (M,S,B,dy,dx) for probe-side parameters (scan position), None otherwise.
     Returns residual r = (A_meas - A_calc) * mask and the list of J_j = dA/dp_j * mask, each (B,dy,dx).
     """
     with torch.no_grad():
@@ -679,28 +872,28 @@ def amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, cal
         mask = detector_mask.to(calculated_amplitudes.dtype)
         residual = (amplitudes - calculated_amplitudes) * mask
 
-        P = propagators_block.unsqueeze(0)
+        P = propagators_block
         D = list(D_init)
         need_b = any(v is not None for v in i_dphase)
         for sr in range(n_slice - 1):
-            patch_sr = object_patches[sr].unsqueeze(0)
+            patch_sr = object_patches[sr]
             if need_b:
-                b_fft = fft2(Prb_ms[sr] * patch_sr, dim=(2, 3)) * P        # = F[Prb_{sr+1}]
+                b_fft = fft2(Prb_ms[sr] * patch_sr, dim=(-2, -1)) * P        # = F[Prb_{sr+1}]
             for j in range(n_par):
                 X = 0
                 if i_dphase[j] is not None:
-                    X = X + i_dphase[j].unsqueeze(0) * b_fft
+                    X = X + i_dphase[j] * b_fft
                 if D[j] is not None:
-                    X = X + P * fft2(D[j] * patch_sr, dim=(2, 3))
-                D[j] = ifft2(X, dim=(2, 3))
+                    X = X + P * fft2(D[j] * patch_sr, dim=(-2, -1))
+                D[j] = ifft2(X, dim=(-2, -1))
 
         amp_floor = e_A * calculated_amplitudes.amax(dim=(-2, -1), keepdim=True)
         A_safe = torch.maximum(calculated_amplitudes, amp_floor).clamp_min(1e-30)
-        patch_last = object_patches[-1].unsqueeze(0)
+        patch_last = object_patches[-1]
         J = []
         for j in range(n_par):
-            dpsi_fft = fftshift(fft2(D[j] * patch_last, dim=(2, 3)), dim=(2, 3))
-            J.append((psi_fft.conj() * dpsi_fft).real.sum(dim=0) / A_safe * mask)
+            dpsi_fft = fftshift(fft2(D[j] * patch_last, dim=(-2, -1)), dim=(-2, -1))
+            J.append(sum_states((psi_fft.conj() * dpsi_fft).real) / A_safe * mask)
         return residual, J
 
 
@@ -725,7 +918,7 @@ def accumulate_adaptive_propagator(tilt_g, tilt_H, tilt_c, thick_sum, theta_x_ma
       tilt_g[pos]  = [<r,J_x>, <r,J_y>]                 (N_pos, 2)
       tilt_H[pos]  = [<J_x,J_x>, <J_x,J_y>, <J_y,J_y>]  (N_pos, 3)
       tilt_c[pos]  = [<J_x,J_z>, <J_y,J_z>]             (N_pos, 2)  tilt-thickness cross terms, only if both are fitted
-      thick_sum   += [<r,J_z>, <J_z,J_z>, <r,r>]        (3,) float64, summed over all blocks of the iteration
+      thick_sum   += [<r,J_z>, <J_z,J_z>, <r,r>]        (3,) float32, summed over all blocks of the iteration
     with r = A_meas - A_calc and <.,.> the sum over detector pixels.
     d(phase)/d(parameter) with phase = -pi*dz/lam * (k^2 - 2*kx*tan(tx) - 2*ky*tan(ty)):
       d/dtx = 2*pi*dz/lam * kx / cos^2(tx),  d/dty = 2*pi*dz/lam * ky / cos^2(ty),  d/ddz = -pi/lam * (k^2 - 2*kx*tan(tx) - 2*ky*tan(ty))
@@ -754,7 +947,7 @@ def accumulate_adaptive_propagator(tilt_g, tilt_H, tilt_c, thick_sum, theta_x_ma
 
         residual, J = amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, i_dphase, [None] * len(i_dphase), e_A)
 
-        thick_sum[2] += (residual * residual).sum().double()
+        thick_sum[2] += (residual * residual).sum()
         if fit_tilt:
             tilt_g[pos_ids, 0] = (residual * J[0]).sum(dim=(-2, -1))
             tilt_g[pos_ids, 1] = (residual * J[1]).sum(dim=(-2, -1))
@@ -762,8 +955,8 @@ def accumulate_adaptive_propagator(tilt_g, tilt_H, tilt_c, thick_sum, theta_x_ma
             tilt_H[pos_ids, 1] = (J[0] * J[1]).sum(dim=(-2, -1))
             tilt_H[pos_ids, 2] = (J[1] * J[1]).sum(dim=(-2, -1))
         if fit_thickness:
-            thick_sum[0] += (residual * J[-1]).sum().double()
-            thick_sum[1] += (J[-1] * J[-1]).sum().double()
+            thick_sum[0] += (residual * J[-1]).sum()
+            thick_sum[1] += (J[-1] * J[-1]).sum()
         if fit_tilt and fit_thickness:
             tilt_c[pos_ids, 0] = (J[0] * J[-1]).sum(dim=(-2, -1))
             tilt_c[pos_ids, 1] = (J[1] * J[-1]).sum(dim=(-2, -1))
@@ -845,6 +1038,208 @@ def subpixel_unshift_sum(g, ramp):
     return ifft2((fft2(g, dim=(2, 3)) * ramp.conj().unsqueeze(0)).sum(dim=1), dim=(1, 2))
 
 
+def subpixel_shift(p, ramp):
+    """Per-position sub-pixel shift of per-position fields p (...,B,dy,dx) (probe frame -> object frame). ramp=None: no shift."""
+    if ramp is None:
+        return p
+    return ifft2(fft2(p, dim=(-2, -1)) * ramp, dim=(-2, -1))
+
+
+def subpixel_unshift(g, ramp):
+    """Adjoint of subpixel_shift, per position, no sum: (...,B,dy,dx) object frame -> probe frame. ramp=None: no shift."""
+    if ramp is None:
+        return g
+    return ifft2(fft2(g, dim=(-2, -1)) * ramp.conj(), dim=(-2, -1))
+
+
+def sum_states(x):
+    """Incoherent sum over all leading state dims (object states M, probe states S): (...,B,dy,dx) -> (B,dy,dx)."""
+    return x.reshape(-1, *x.shape[-3:]).sum(dim=0)
+
+
+def build_block_probe(proben, ramp, b_size, occupancy_sqrt=None, opr_variation=None):
+    """Entrance probe of a block of positions for every (object state, probe state) pair: (S,dy,dx) -> (M,S,B,dy,dx).
+
+    opr_variation : (B,dy,dx) OPR variation of the dominant probe state in the probe frame (added to state 0), None = off.
+    occupancy_sqrt: (M,) square roots of the object state occupancies, None = single object state (M = 1).
+    The factor sqrt(w_l) is carried by the wave, so I = sum over all leading dims of |Psi|^2 = sum_l w_l sum_k |Psi_lk|^2,
+    and all gradients of the object states, probe states, positions and propagator parameters contain w_l automatically.
+    """
+    probe_b = subpixel_shift_probe(proben, ramp, b_size)
+    if opr_variation is not None:
+        probe_b = torch.cat([(probe_b[0] + subpixel_shift(opr_variation, ramp)).unsqueeze(0), probe_b[1:]], dim=0)
+    probe_b = probe_b.unsqueeze(0)
+    if occupancy_sqrt is not None:
+        probe_b = occupancy_sqrt.view(-1, 1, 1, 1, 1) * probe_b
+    return probe_b
+
+
+def orthonormalize_modes(modes, weights=None):
+    """Gram-Schmidt orthonormalization of the modes (K,dy,dx) (QR with a positive real diagonal of R).
+
+    weights (N,K): if given, transformed so that weights @ modes is unchanged (weights @ R^T), else left alone.
+    """
+    K = modes.shape[0]
+    Q, R = torch.linalg.qr(modes.reshape(K, -1).T)
+    d = torch.diagonal(R)
+    ph = torch.where(d.abs() > 0, d / d.abs().clamp_min(1e-30), torch.ones_like(d))
+    Q = Q * ph[None, :]
+    R = ph.conj()[:, None] * R
+    modes = Q.T.reshape(modes.shape)
+    if weights is not None:
+        weights = weights @ R.T
+    return modes, weights
+
+
+def project_out_probe(modes, probe0):
+    """Remove the component along the shared dominant probe P0 from the modes (K,dy,dx).
+
+    A variation along P0 itself is a per-position complex scaling of P0. Its phase does not change the intensity
+    (the phase of every probe state at every position is free), so the weights along P0 would drift as random phases,
+    and folding their mean into P0 would shrink P0. The OPR modes are therefore kept orthogonal to P0, and the
+    observable part, a real scaling (beam intensity variation), is carried by the separate real OPR scale a_j.
+    """
+    p = probe0.reshape(-1)
+    p = p / p.norm().clamp_min(1e-30)
+    U = modes.reshape(modes.shape[0], -1)
+    return (U - (U @ p.conj())[:, None] * p[None, :]).reshape(modes.shape)
+
+
+def initialize_opr_modes(probe0, n_opr_mode, N_pos):
+    """Initial OPR modes (K,dy,dx) and weights (N_pos,K) of the dominant probe state.
+
+    The modes start as Hermite-like modulations of the probe, x^m y^n * P0 in the order of the probe mixstates
+    (linear, quadratic, ...; P0 itself is left out, see project_out_probe), orthogonal to P0 and orthonormalized;
+    the weights and the real scales start at zero (no variation),
+    so the first OPR iteration only fits the weights, and the modes follow from the second one (power iteration).
+    """
+    dy, dx = probe0.shape
+    device = probe0.device
+    intensity = probe0.abs().pow(2)
+    yy = torch.arange(dy, device=device, dtype=torch.float32) - dy / 2
+    xx = torch.arange(dx, device=device, dtype=torch.float32) - dx / 2
+    Y, X = torch.meshgrid(yy, xx, indexing='ij')
+    rr = torch.sqrt(X**2 + Y**2)
+    order = torch.argsort(rr.flatten())
+    cum_energy = torch.cumsum(intensity.flatten()[order], dim=0)
+    w = rr.flatten()[order][cum_energy >= 0.9 * cum_energy[-1]][0].clamp_min(1.0)
+    h_list = [[0,0],[0,1],[1,0],[2,0],[1,1],
+              [0,2],[0,3],[1,2],[2,1],[3,0],
+              [4,0],[3,1],[2,2],[1,3],[0,4],
+              [1,4],[2,3],[3,2],[4,1],[4,2],
+              [3,3],[2,4],[3,4],[4,3],[4,4]]
+    h_list = h_list[1:]
+    if n_opr_mode > len(h_list):
+        raise ValueError(f'n_opr_mode must not exceed {len(h_list)}')
+    modes = torch.stack([(X / w)**m * (Y / w)**n * probe0 for m, n in h_list[:n_opr_mode]], dim=0).to(torch.complex64)
+    modes, _ = orthonormalize_modes(project_out_probe(modes, probe0))
+    weights = torch.zeros((N_pos, n_opr_mode), dtype=torch.complex64, device=device)
+    scale = torch.zeros(N_pos, dtype=torch.float32, device=device)
+    return modes, weights, scale
+
+
+def opr_block_variation(opr_modes, opr_weights, opr_scale, pos_ids, probe0):
+    """OPR variation of the dominant probe state for a block of positions (B,dy,dx): a_j P0 + sum_k c_jk U_k."""
+    K, dy, dx = opr_modes.shape
+    variation = (opr_weights[pos_ids] @ opr_modes.reshape(K, -1)).reshape(-1, dy, dx)
+    return variation + opr_scale[pos_ids].view(-1, 1, 1) * probe0
+
+
+def opr_update(opr_modes, opr_weights, opr_scale, pos_ids, rho, s_opr, probe0):
+    """Orthogonal probe relaxation update for one block (Odstrcil et al., Opt. Express 24, 8360 (2016); J. Synchrotron Rad. 25, 9 (2018)).
+
+    The dominant probe state at position j is P_j = (1 + a_j) P_0 + sum_k c_jk U_k: the shared probe P_0 plus a variation
+    restricted to K orthonormal modes U_k orthogonal to P_0 (a rank-K approximation of the stack of all per-position
+    probes, OPR), and a real scale a_j of P_0 (variable intensity).
+    rho (B,dy,dx): per-position update of the dominant probe state in the probe frame. Its block mean is the shared update
+    (done by the engine), so the deviations R_j = rho_j - <rho> are what the modes have to explain. Vectorized over modes and positions:
+      modes  : U <- orth( U + s_opr * (C^H C + mu)^-1 C^H R )          one damped step of the power (subspace) iteration
+      weights: c_j <- (1 - s_opr) c_j + s_opr * (c_j U_old + R_j) U^H   least-squares projection of the target variation
+      scales : a_j <- a_j + s_opr * Re<P_0, R_j> / ||P_0||^2               the observable (real) part of R_j along P_0
+    mu = B * mean(|c|^2) over ALL positions keeps the modes from jumping to the residual of a single block.
+    probe0 (dy,dx): shared dominant probe P0, the modes are kept orthogonal to it (project_out_probe).
+    Returns the updated (opr_modes, opr_weights, opr_scale).
+    """
+    K, dy, dx = opr_modes.shape
+    b_size = rho.shape[0]
+    R = (rho - rho.mean(dim=0, keepdim=True)).reshape(b_size, -1)
+    U = opr_modes.reshape(K, -1)
+    c = opr_weights[pos_ids]
+    T = c @ U + R
+
+    G = c.conj().T @ c
+    mu = b_size * opr_weights.abs().pow(2).mean() + 1e-30
+    dU = torch.linalg.solve(G + mu * torch.eye(K, dtype=G.dtype, device=G.device), c.conj().T @ R)
+    U_new, _ = orthonormalize_modes(project_out_probe((U + s_opr * dU).reshape(K, dy, dx), probe0))
+
+    opr_weights = opr_weights.clone()
+    opr_weights[pos_ids] = (1 - s_opr) * c + s_opr * (T @ U_new.reshape(K, -1).conj().T)
+
+    p = probe0.reshape(-1)
+    opr_scale = opr_scale.clone()
+    opr_scale[pos_ids] += s_opr * (R @ p.conj()).real / p.abs().pow(2).sum().clamp_min(1e-30)
+    return U_new, opr_weights, opr_scale
+
+
+def opr_finalize(opr_modes, opr_weights, opr_scale, proben, sy, sx, smooth_sigma=0):
+    """End of an OPR iteration: smooth the weights and scales over the scan, move their means into the shared probe P_0,
+    keep the modes orthogonal to the new P_0, and rotate them to the principal components of the variation (SVD),
+    sorted by their energy. The total probe of every position is unchanged except for the smoothing and second-order
+    terms. Returns (opr_modes, opr_weights, opr_scale, proben).
+    """
+    K, dy, dx = opr_modes.shape
+    if smooth_sigma > 0:
+        maps = torch.cat([opr_weights.real, opr_weights.imag, opr_scale[:, None]], dim=1).T.reshape(2 * K + 1, sy, sx)
+        maps = gaussian_smooth_maps(maps, smooth_sigma).reshape(2 * K + 1, -1).T
+        opr_weights = torch.complex(maps[:, :K], maps[:, K:2 * K])
+        opr_scale = maps[:, 2 * K].contiguous()
+
+    proben = proben.clone()
+    scale_mean = opr_scale.mean()
+    proben[0] *= 1 + scale_mean
+    opr_scale = (1 + opr_scale) / (1 + scale_mean) - 1
+    weights_mean = opr_weights.mean(dim=0)
+    proben[0] += (weights_mean @ opr_modes.reshape(K, -1)).reshape(dy, dx)
+    opr_weights = opr_weights - weights_mean
+    opr_modes, opr_weights = orthonormalize_modes(project_out_probe(opr_modes, proben[0]), opr_weights)
+
+    _, S, Wh = torch.linalg.svd(opr_weights, full_matrices=False)
+    opr_weights = opr_weights @ Wh.conj().T
+    opr_modes = (Wh @ opr_modes.reshape(K, -1)).reshape(K, dy, dx)
+    return opr_modes, opr_weights, opr_scale, proben
+
+
+def collect_opr_parameters(opr_modes, opr_weights, opr_scale, proben, sy, sx, n_opr_mode, s_opr, opr_start_iteration, opr_smooth_sigma):
+    """OPR results for saving / plotting (None if OPR was off or never started).
+
+    'opr_modes' (K,dy,dx) orthonormal and orthogonal to proben[0], 'opr_weights' (sy,sx,K), 'opr_scale' (sy,sx) real:
+    dominant probe state at scan position (iy,ix) is (1 + opr_scale[iy,ix]) * proben[0] + sum_k opr_weights[iy,ix,k] * opr_modes[k].
+    'opr_relative_variation' (K,): rms over the scan of |c_k| / ||P_0||, the relative probe variation carried by every mode.
+    """
+    if opr_modes is None:
+        return None
+    probe_norm = proben[0].abs().pow(2).sum().sqrt().clamp_min(1e-30)
+    relative_variation = (opr_weights.abs().pow(2).mean(dim=0).sqrt() / probe_norm).cpu().numpy()
+
+    print_and_log(f'')
+    print_and_log(f'####################### OPR results ######################')
+    for k in range(n_opr_mode):
+        print_and_log(f'    OPR mode {k+1}: relative probe variation (rms) = {relative_variation[k]*100:.3f} %')
+    print_and_log(f'    OPR scale (probe intensity variation): rms = {opr_scale.pow(2).mean().sqrt().item()*100:.3f} %')
+
+    return {
+        'opr_modes': opr_modes.cpu().numpy(),
+        'opr_weights': opr_weights.cpu().numpy().reshape(sy, sx, n_opr_mode),
+        'opr_scale': opr_scale.cpu().numpy().reshape(sy, sx),
+        'opr_relative_variation': relative_variation,
+        'mean_probe': proben[0].cpu().numpy(),
+        'n_opr_mode': n_opr_mode,
+        's_opr': s_opr,
+        'opr_start_iteration': opr_start_iteration,
+        'opr_smooth_sigma': opr_smooth_sigma,
+    }
+
+
 def accumulate_position(pos_g, pos_H, pos_ids, Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, dy, dx, device, e_A=1e-6):
     """Accumulate Gauss-Newton statistics of the scan-position update (nothing is updated here).
 
@@ -855,10 +1250,10 @@ def accumulate_position(pos_g, pos_H, pos_ids, Prb_ms, object_patches, psi_fft, 
     """
     with torch.no_grad():
         pos_ids = pos_ids.long()
-        qy = fftfreq(dy, device=device)[None, None, :, None]
-        qx = fftfreq(dx, device=device)[None, None, None, :]
-        probe_fft = fft2(Prb_ms[0], dim=(2, 3))
-        D_init = [ifft2(-2j * torch.pi * qy * probe_fft, dim=(2, 3)), ifft2(-2j * torch.pi * qx * probe_fft, dim=(2, 3))]
+        qy = fftfreq(dy, device=device)[:, None]
+        qx = fftfreq(dx, device=device)[None, :]
+        probe_fft = fft2(Prb_ms[0], dim=(-2, -1))
+        D_init = [ifft2(-2j * torch.pi * qy * probe_fft, dim=(-2, -1)), ifft2(-2j * torch.pi * qx * probe_fft, dim=(-2, -1))]
 
         residual, J = amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, [None, None], D_init, e_A)
 
@@ -910,6 +1305,10 @@ def LSQML_engine(iter_max, s_O, s_P,
                 probe_fit=False,
                 probe_support_mask=False,
                 object_all_states=False,     # True: object update uses all probe states (incoherent sum) instead of state 0 only
+                object_state_occupancy=None, # (n_object_state,) occupancies of the object states (objectn 4D), None = uniform
+                object_state_start_iteration=None, # object states are kept identical (single-state model) before this iteration, then separated
+                object_state_init_noise=1e-2,      # rad, random phase std. added to the object states beyond the first when they are separated
+                object_state_coupling=0,           # 0-1, every iteration pulls the object states towards their occupancy-weighted mean, 0 = off
                 s_apc_theta=0,               # step of the adaptive propagator tilt update, 0 = off
                 s_apc_thickness=0,           # step of the adaptive propagator thickness update, 0 = off
                 apc_start_iteration=None,
@@ -917,6 +1316,10 @@ def LSQML_engine(iter_max, s_O, s_P,
                 pc_start_iteration=None,
                 pc_interval = 5,             # after pc_start_iteration the scan positions are updated once every pc_interval iterations
                 subpixel_position=True,     # True: cut object patches at floor(position) and apply the sub-pixel part to the probe
+                n_opr_mode=0,                # number of orthogonal probe relaxation (OPR) modes of the dominant probe state, 0 = off
+                s_opr=0.5,                   # step of the OPR update
+                opr_start_iteration=None,
+                opr_smooth_sigma=0,          # scan pixels, Gaussian smoothing of the OPR weights over the scan, 0 = off
                 POA=False,
                 l2_fft_lambdaTikhonov=0, 
                 l1_fft_softThreshold=0, 
@@ -924,8 +1327,33 @@ def LSQML_engine(iter_max, s_O, s_P,
                 kz_regularization=0, 
                 zblur_std=0,
                 rh_positive_phase=False, 
-                FFT_phase_offset=0,
+                FFT_phase_offset=None,
+                object_phase_update=False,   # True: the object phase is updated directly (O = A exp(i phi), chain rule) and kept unwrapped
+                fft_constraint_domain='complex',   # 'complex': L2/L1/L0 Fourier constraints on the object, 'log': on log O = ln A + i*phi with the unwrapped phase (needs object_phase_update)
+                show_results=None,           # display mode of the figures of the engine (position clusters, error at interruption), None = mode of the run
                 ):
+    """Multislice mixed-state ptychography by the least-squares maximum-likelihood (LSQML) method.
+
+    Block-wise updates of the object and probe with optimal (least-squares) step lengths, after Odstrcil et al. (2018).
+    iter_max: iterations; s_O, s_P: object and probe step factors; data_4D (sy, sx, dy, dx); Voltage (kV);
+    alpha (rad); aperture_radius (pixels); posset from initialize_iterPtycho_patch_position; proben0 (n_state, dy, dx);
+    objectn (n_slice, Oy, Ox) or (n_object_state, n_slice, Oy, Ox) for a mixed-state object; slice_thickness (Å);
+    k_theta from the probe initialization.
+    Main options: noise_model ('amplitude', 'poisson', 'gaussian', 'anscombe'), detector_mask, regularization epsilons
+    (e_f, e_g, e_LSQ), probe constraints (orthogonalization, sorting, aberration fit, support mask), mixed-state object
+    (occupancy, start iteration, initial noise, coupling), adaptive propagator (tilt / thickness steps), position
+    correction, orthogonal probe relaxation (n_opr_mode, s_opr), object constraints (POA, L2/L1/L0 Fourier, kz
+    regularization, z blur, positive phase) and FFT_phase_offset (applied once to the final object). Parameters ending in _start_iteration default
+    to 0.25*iter_max. The comments in the signature describe every option.
+    object_phase_update: the object update acts on the amplitude and the phase of O = A exp(i phi) (object_phase_step), the
+    phase is accumulated without wrapping; the complex constraints are followed by sync_object_phase, the positive phase
+    and POA constraints act on the unwrapped phase. fft_constraint_domain = 'log' applies the L2/L1/L0 Fourier
+    constraints to log O = ln A + i*phi (unwrapped phi, log_object) instead of O (zero frequency kept); for a weak object
+    log O ~ O - 1, so this is the complex-domain constraint extended to strong (> pi) phases.
+    Returns object, probe, probe exit waves, error history, object and probe LSQ step histories, mean position shift
+    history, corrected posset, CBED comparison, adaptive propagator parameters, OPR parameters and the unwrapped object
+    phase (same shape as the object, None if object_phase_update is off).
+    """
     if device is None:
         if torch.cuda.is_available():
             device = torch.device("cuda:0")
@@ -936,7 +1364,10 @@ def LSQML_engine(iter_max, s_O, s_P,
 
     sy, sx, dy, dx = data_4D.shape
     n_state = proben0.shape[0]
-    n_slice = objectn.shape[0]
+    if objectn.ndim == 3:
+        objectn = objectn[None]
+    n_object_state = objectn.shape[0]
+    n_slice = objectn.shape[1]
     N_pos = sy * sx
 
     if n_block is None:
@@ -948,16 +1379,34 @@ def LSQML_engine(iter_max, s_O, s_P,
 
     position_correction = s_position_correction > 0
 
+    opr = n_opr_mode > 0
+
     # if s_position_correction > 0:
     #     subpixel_position = True
+
+    if fft_constraint_domain not in ('complex', 'log'):
+        raise ValueError("fft_constraint_domain must be 'complex' or 'log'")
+    if fft_constraint_domain == 'log' and not object_phase_update:
+        raise ValueError("fft_constraint_domain = 'log' needs object_phase_update = True (the wrapped phase has 2*pi jumps)")
 
     if pc_start_iteration is None:
         pc_start_iteration = 0.25 * iter_max
     if apc_start_iteration is None:
         apc_start_iteration = 0.25 * iter_max
+    if opr_start_iteration is None:
+        opr_start_iteration = 0.25 * iter_max
 
     pc_start_iteration = int(np.ceil(pc_start_iteration))
-         
+    opr_start_iteration = int(np.ceil(opr_start_iteration))
+    if object_state_start_iteration is None:
+        object_state_start_iteration = 0.25 * iter_max
+    object_state_start_iteration = int(np.ceil(object_state_start_iteration))
+
+    if object_state_occupancy is None:
+        object_state_occupancy = np.ones(n_object_state)
+    object_state_occupancy = np.asarray(object_state_occupancy, dtype=np.float32).ravel()
+    object_state_occupancy = object_state_occupancy / object_state_occupancy.sum()
+
     if detector_mask is None:
         detector_mask = np.ones((dy, dx), dtype=np.float32)
 
@@ -988,9 +1437,19 @@ def LSQML_engine(iter_max, s_O, s_P,
     print_and_log(f'    Object FFT LambdaTikhonov (L2): {l2_fft_lambdaTikhonov}')
     print_and_log(f'    Object FFT SoftThreshold (L1): {l1_fft_softThreshold}')
     print_and_log(f'    Object FFT HardThreshold (L0): {l0_fft_hardThreshold}')
+    print_and_log(f'    Object FFT Constraint Domain: {fft_constraint_domain}')
     print_and_log(f'    Object kz Regularization: {kz_regularization}')
     print_and_log(f'    Object zblur Std: {zblur_std} Å')
     print_and_log(f'    Object FFT phase offset: {FFT_phase_offset}')
+    print_and_log(f'    Direct Object Phase Update: {object_phase_update}')
+    if n_object_state > 1:
+        print_and_log(f'')
+        print_and_log(f'Object Mixed States Activited:')
+        print_and_log(f'    Object States: {n_object_state}')
+        print_and_log(f'    Object State Occupancies: {np.round(object_state_occupancy, 4).tolist()}')
+        print_and_log(f'    Start for Separating Object States: {object_state_start_iteration}th iteration')
+        print_and_log(f'    Object State Phase Noise at Separation: {object_state_init_noise} rad')
+        print_and_log(f'    Object State Coupling: {object_state_coupling}')
     if adaptive_propagator:
         print_and_log(f'')
         print_and_log(f'Adaptive Propagator Activited:')
@@ -1004,9 +1463,16 @@ def LSQML_engine(iter_max, s_O, s_P,
         print_and_log(f'    Start for Position Correction: {pc_start_iteration}th iteration')
         print_and_log(f'    Interval for Position Correction: every {pc_interval} iterations')
         print_and_log(f'    Sub-pixel Probe Shift: {subpixel_position}')
-    
+    if opr:
+        print_and_log(f'')
+        print_and_log(f'Orthogonal Probe Relaxation (OPR) Activited:')
+        print_and_log(f'    Number of OPR Modes: {n_opr_mode}')
+        print_and_log(f'    Step for OPR: {s_opr}')
+        print_and_log(f'    Start for OPR: {opr_start_iteration}th iteration')
+        print_and_log(f'    Smoothing Sigma of OPR Weights: {opr_smooth_sigma} scan pixels')
 
-    
+
+
     wavelength = calculate_wavelength(Voltage)
     propagators = np.fft.fftshift(np.exp(-1j*2*np.pi/wavelength*0.5*slice_thickness*k_theta**2))
 
@@ -1016,6 +1482,15 @@ def LSQML_engine(iter_max, s_O, s_P,
     object_GPU = torch.from_numpy(objectn.astype(np.complex64)).to(device)
     posset_GPU = torch.from_numpy(posset.astype(np.float32)).to(device)
     propagators_GPU = torch.from_numpy(propagators.astype(np.complex64)).to(device)
+
+    occupancy_GPU = torch.from_numpy(object_state_occupancy).to(device)
+    occupancy_sqrt = occupancy_GPU.sqrt() if n_object_state > 1 else None
+    occupancy_5D = occupancy_GPU.view(-1, 1, 1, 1, 1)
+    occupancy_sqrt_5D = occupancy_GPU.sqrt().view(-1, 1, 1, 1, 1)
+
+    opr_modes_GPU = None             # initialized from the dominant probe state at opr_start_iteration
+    opr_weights_GPU = None
+    opr_scale_GPU = None
 
     if adaptive_propagator:
         theta_x_map = torch.zeros((sy, sx), dtype=torch.float32, device=device)
@@ -1030,7 +1505,9 @@ def LSQML_engine(iter_max, s_O, s_P,
         prop_tilt_c = torch.zeros((sy * sx, 2), dtype=torch.float32, device=device)
         prop_thick_sum = torch.zeros(3, dtype=torch.float32, device=device)
 
-    _, Oy, Ox = object_GPU.shape
+    _, _, Oy, Ox = object_GPU.shape
+    n_obj_2D = n_object_state * n_slice          # object states x slices, for the slice-wise 2D constraints
+    object_phase_GPU = object_GPU.angle() if object_phase_update else None   # unwrapped object phase
     y_ind = torch.arange(dy, device=device, dtype=torch.int32)
     x_ind = torch.arange(dx, device=device, dtype=torch.int32)
 
@@ -1054,7 +1531,7 @@ def LSQML_engine(iter_max, s_O, s_P,
         basis, apeture_mask = build_pupil_phase_basis(dy, dx, alpha, aperture_radius, device)
 
     if position_clustering:
-        spatial_blocks = scan_position_clustering(posset_GPU, n_block, device=device, plot_cluster=plot_cluster)
+        spatial_blocks = scan_position_clustering(posset_GPU, n_block, device=device, plot_cluster=plot_cluster, show_results=show_results)
 
 
     start_time = time.time()
@@ -1091,12 +1568,17 @@ def LSQML_engine(iter_max, s_O, s_P,
             posset_blocks = list(torch.tensor_split(posset_shuffled, n_block, dim=0))
 
         if probe_orthog_constr:
-            proben_GPU = probe_orthogonalization(proben_GPU, n_state, device=device)
+            if opr_modes_GPU is not None and n_state > 1:      # OPR running: state 0 carries the OPR variation, orthogonalize states 1.. only
+                proben_GPU[1:] = probe_orthogonalization(proben_GPU[1:], n_state - 1, device=device)
+            else:
+                proben_GPU = probe_orthogonalization(proben_GPU, n_state, device=device)
 
         if sorting_probe:
-            intensities = proben_GPU.abs().pow(2).sum(dim=(-2, -1))
-            intensities_order = torch.argsort(intensities, descending=True)
-            proben_GPU = proben_GPU[intensities_order]
+            proben_GPU = sort_probe_states(proben_GPU, keep_first=opr_modes_GPU is not None)
+
+        opr_active = opr and i >= opr_start_iteration
+        if opr_active and opr_modes_GPU is None:
+            opr_modes_GPU, opr_weights_GPU, opr_scale_GPU = initialize_opr_modes(proben_GPU[0], n_opr_mode, N_pos)
 
         if i == 0 or (i + 1) % 10 == 0:
             gObj_d = torch.zeros((Oy, Ox), dtype=torch.complex64, device=device)
@@ -1112,6 +1594,10 @@ def LSQML_engine(iter_max, s_O, s_P,
                     proben_i = proben_GPU[0].abs().pow(2).unsqueeze(0).expand(b_size, dy, dx).to(torch.complex64)
                 gObj_d = gObj_d.ravel().index_add_(0, indice.ravel(), proben_i.ravel()).reshape((Oy, Ox))
 
+            # illumination of object state l carries its occupancy w_l
+            gObj_d_states = occupancy_GPU.view(-1, 1, 1) * gObj_d.unsqueeze(0)
+            gObj_d_reg = (gObj_d_states**2 + (e_g * gObj_d_states.abs().amax(dim=(-2, -1), keepdim=True))**2).sqrt()
+
         for pos_block in posset_blocks:
             b_size = pos_block.shape[0]
             if b_size == 0:
@@ -1120,7 +1606,8 @@ def LSQML_engine(iter_max, s_O, s_P,
             ind_y = (pos_block[:, 2][:, None, None] + y_ind[None, :, None]).to(dtype=torch.int32)
             ind_x = (pos_block[:, 3][:, None, None] + x_ind[None, None, :]).to(dtype=torch.int32)
             indice = ind_y * Ox + ind_x
-            Illuminated_patches = object_GPU[:, ind_y, ind_x]
+            # (n_slice, M, 1, B, dy, dx): broadcasts against the waves (M, S, B, dy, dx) of all object / probe state pairs
+            Illuminated_patches = object_GPU[:, :, ind_y, ind_x].transpose(0, 1).unsqueeze(2)
             amplitudes_patches = data_4D_sqrt_GPU[poss_1D]
 
             amplitudes_patches *= detector_mask_GPU
@@ -1133,18 +1620,19 @@ def LSQML_engine(iter_max, s_O, s_P,
                 propagators_block = propagators_GPU.unsqueeze(0).expand(b_size, dy, dx)
 
             ramp = subpixel_ramp(pos_block[:, 2], pos_block[:, 3], dy, dx, device) if subpixel_position else None
-            Prb_ms = [subpixel_shift_probe(proben_GPU, ramp, b_size)]
+            opr_variation = opr_block_variation(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, poss_1D.long(), proben_GPU[0]) if opr_active else None
+            Prb_ms = [build_block_probe(proben_GPU, ramp, b_size, occupancy_sqrt, opr_variation)]
 
             for s in range(n_slice):
-                psi = Prb_ms[s] * Illuminated_patches[s].unsqueeze(0)
+                psi = Prb_ms[s] * Illuminated_patches[s]
 
                 if s != n_slice - 1:
-                    psifft = fft2(psi, dim=(2, 3))
-                    psifft *= propagators_block[None, :, :, :]
-                    Prb_ms.append(ifft2(psifft, dim=(2, 3)))
+                    psifft = fft2(psi, dim=(-2, -1))
+                    psifft *= propagators_block
+                    Prb_ms.append(ifft2(psifft, dim=(-2, -1)))
 
-            psi_fft = fftshift(fft2(psi, dim=(2, 3)), dim=(2, 3))
-            a_psi_fft = psi_fft.abs().pow(2).sum(dim=0).sqrt()
+            psi_fft = fftshift(fft2(psi, dim=(-2, -1)), dim=(-2, -1))
+            a_psi_fft = sum_states(psi_fft.abs().pow(2)).sqrt()
 
             if fit_tilt or fit_thickness:
                 accumulate_adaptive_propagator(
@@ -1183,60 +1671,76 @@ def LSQML_engine(iter_max, s_O, s_P,
 
             chi_fft_R *= detector_mask_GPU
 
-            chi_fft = psi_fft * chi_fft_R.unsqueeze(0).to(torch.complex64)
-            chi = ifft2(ifftshift(chi_fft, dim=(2, 3)), dim=(2, 3))
+            chi_fft = psi_fft * chi_fft_R.to(torch.complex64)
+            chi = ifft2(ifftshift(chi_fft, dim=(-2, -1)), dim=(-2, -1))
 
 
             for sr in range(n_slice - 1, -1, -1):
                 if sr != n_slice - 1:
-                    chi_fft = fft2(chi, dim=(2, 3))
-                    chi_fft /= propagators_block[None, :, :, :]
-                    chi = ifft2(chi_fft, dim=(2, 3))
+                    chi_fft = fft2(chi, dim=(-2, -1))
+                    chi_fft /= propagators_block
+                    chi = ifft2(chi_fft, dim=(-2, -1))
 
+                patch_sr = Illuminated_patches[sr]                                   # (M,1,B,dy,dx)
+
+                # object update, all object states at once: (M,B,dy,dx) -> (M,Oy,Ox)
                 if object_all_states:
-                    gObj_i = (chi * Prb_ms[sr].conj()).sum(dim=0)
+                    gObj_i = (chi * Prb_ms[sr].conj()).sum(dim=1)
                 else:
-                    gObj_i = chi[0] * Prb_ms[sr][0].conj()
-                gObj_u = torch.zeros((Oy, Ox), dtype=torch.complex64, device=device)
-                gObj_u = gObj_u.ravel().index_add_(0, indice.ravel(), gObj_i.ravel()).reshape((Oy, Ox))
-                gObj = gObj_u / (gObj_d**2 + (e_g * gObj_d.abs().max())**2).sqrt()
+                    gObj_i = chi[:, 0] * Prb_ms[sr][:, 0].conj()
+                gObj_u = torch.zeros((n_object_state, Oy * Ox), dtype=torch.complex64, device=device)
+                gObj_u = gObj_u.index_add_(1, indice.ravel(), gObj_i.reshape(n_object_state, -1)).reshape((n_object_state, Oy, Ox))
+                gObj = gObj_u / gObj_d_reg
                 #gObj = gObj_u / (gObj_d  + e_g * gObj_d.abs().max())
                 #gObj = gObj_u / (gObj_d_i**2 + (e_g * gObj_d_i.abs().max())**2).sqrt()
 
-                gObj_patches = gObj[ind_y, ind_x]
+                gObj_patches = gObj[:, ind_y, ind_x]                                 # (M,B,dy,dx)
                 if object_all_states:
-                    gOP = gObj_patches.unsqueeze(0) * Prb_ms[sr]
-                    Mr_0 = (gOP.conj() * chi).real.sum(dim=(0, 2, 3))
-                    Ml_00 = gOP.abs().pow(2).sum(dim=(0, 2, 3))
+                    gOP = gObj_patches.unsqueeze(1) * Prb_ms[sr]
+                    Mr_0 = (gOP.conj() * chi).real.sum(dim=(1, 3, 4))
+                    Ml_00 = gOP.abs().pow(2).sum(dim=(1, 3, 4))
                 else:
-                    gOP = gObj_patches * Prb_ms[sr].sum(dim=0)
-                    Mr_0 = (gOP.conj() * chi.sum(dim=0)).real.sum(dim=(1, 2))
-                    Ml_00 = gOP.abs().pow(2).sum(dim=(1, 2))
-                Ml_00 += e_LSQ * Ml_00.mean()
-                a_O = (Mr_0 / Ml_00 * s_O).mean() / n_slice
-                Obj_LSQ_step[i][sr] += a_O / n_block
-                object_GPU[sr] += a_O * gObj
+                    gOP = gObj_patches * Prb_ms[sr].sum(dim=1)
+                    Mr_0 = (gOP.conj() * chi.sum(dim=1)).real.sum(dim=(2, 3))
+                    Ml_00 = gOP.abs().pow(2).sum(dim=(2, 3))
+                Ml_00 += e_LSQ * Ml_00.mean(dim=1, keepdim=True)
+                a_O = (Mr_0 / Ml_00 * s_O).mean(dim=1) / n_slice                    # (M,) LSQ step of every object state
+                Obj_LSQ_step[i][sr] += a_O[0] / n_block
+                if object_phase_update:
+                    object_GPU[:, sr], object_phase_GPU[:, sr] = object_phase_step(object_GPU[:, sr], object_phase_GPU[:, sr], a_O[:, None, None] * gObj)
+                else:
+                    object_GPU[:, sr] += a_O[:, None, None] * gObj
 
-                gPrb_i = chi * Illuminated_patches[sr].unsqueeze(0).conj()
+                gPrb_i = chi * patch_sr.conj()
 
                 if sr == 0:
-                    gPrb_u = subpixel_unshift_sum(gPrb_i, ramp)
-                    gPrb_d = Illuminated_patches[sr].abs().pow(2).sum(dim=0).unsqueeze(0)
+                    # d(wave_lk)/dP_k = sqrt(w_l) O_l, summed over the object states
+                    gPrb_m = (occupancy_sqrt_5D * gPrb_i).sum(dim=0)                  # (S,B,dy,dx)
+                    gPrb_u = subpixel_unshift_sum(gPrb_m, ramp)
+                    O_abs2 = (occupancy_5D * patch_sr.abs().pow(2)).sum(dim=(0, 1))   # (B,dy,dx)
+                    gPrb_d = O_abs2.sum(dim=0).unsqueeze(0)
                     #gPrb = gPrb_u / (gPrb_d**2 + (e_g * gPrb_d.max())**2).sqrt()
                     #gPrb = gPrb_u / (gPrb_d + e_g * gPrb_d.max())
                     gPrb = gPrb_u / gPrb_d
 
-                    gPO = subpixel_shift_probe(gPrb, ramp, b_size) * Illuminated_patches[sr].unsqueeze(0)
-                    Mr_1 = (gPO.conj() * chi).real.sum(dim=(2, 3))
-                    Ml_11 = gPO.abs().pow(2).sum(dim=(2, 3))
+                    gPO = occupancy_sqrt_5D * subpixel_shift_probe(gPrb, ramp, b_size).unsqueeze(0) * patch_sr
+                    Mr_1 = (gPO.conj() * chi).real.sum(dim=(0, 3, 4))
+                    Ml_11 = gPO.abs().pow(2).sum(dim=(0, 3, 4))
                     Ml_11 += e_LSQ * Ml_11.mean()
                     a_P = (Mr_1 / Ml_11).mean(dim=1) * s_P
                     Prb_LSQ_step[i] += a_P / n_block
+
+                    if opr_active:
+                        # per-position update of the dominant probe state, preconditioned like the object update
+                        O_norm = (O_abs2**2 + (e_g * O_abs2.amax(dim=(-2, -1), keepdim=True))**2).sqrt()
+                        rho = subpixel_unshift(gPrb_m[0] / O_norm, ramp)
+                        opr_modes_GPU, opr_weights_GPU, opr_scale_GPU = opr_update(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, poss_1D.long(), rho, s_opr, proben_GPU[0])
+
                     proben_GPU += a_P[:, None, None] * gPrb
                 chi = gPrb_i
 
             I_m = amplitudes_patches.pow(2)
-            I_c = psi_fft.abs().pow(2).sum(dim=0)
+            I_c = sum_states(psi_fft.abs().pow(2))
             A_c = I_c.sqrt()
             m = detector_mask_GPU
 
@@ -1258,13 +1762,7 @@ def LSQML_engine(iter_max, s_O, s_P,
         if torch.isnan(err_u / err_d):
             print('')
             print('Interrupted')
-            plt.figure(figsize=(6,4))
-            plt.semilogy(range(len(err[:i].cpu())), err[:i].cpu(), color='red')
-            plt.xlabel("Iteration")
-            plt.ylabel("Error")
-            plt.title("Convergence Curve at Interruption", color='red')
-            plt.tight_layout()
-            plt.show()
+            interrupted_error_plot(err[:i].cpu().numpy(), show_results=show_results)
 
             raise ValueError("err is NaN. Try using different values of s_O and s_P")
         
@@ -1274,21 +1772,41 @@ def LSQML_engine(iter_max, s_O, s_P,
 
         posset_GPU = torch.cat(posset_blocks, dim=0)
 
+        if n_object_state > 1:
+            object_GPU = object_states_constraint(object_GPU, occupancy_GPU, i + 1, object_state_start_iteration, object_state_init_noise, object_state_coupling)
+
+        if opr_active:
+            opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU = opr_finalize(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU, sy, sx, smooth_sigma=opr_smooth_sigma)
+
         if probe_fit:
-            for ns in range(n_state):
-                proben_GPU[ns] = fit_probe_with_aberration(proben_GPU[ns], wavelength, basis, apeture_mask, device=device)["probe_fit"]
+            # only the dominant (coherent) probe state is an aberrated aperture, the other mixed states are not
+            proben_GPU[0] = fit_probe_with_aberration(proben_GPU[0], wavelength, basis, apeture_mask, device=device)["probe_fit"]
 
         if probe_support_mask and i > iter_max/4:
             proben_GPU = apply_probe_support_mask(proben_GPU, apeture_mask)
+            if opr_active:
+                opr_modes_GPU, opr_weights_GPU = orthonormalize_modes(apply_probe_support_mask(opr_modes_GPU, apeture_mask), opr_weights_GPU)
+
+        # Fourier constraints act on the complex object, or on log O = ln A + i*phi (unwrapped phase)
+        fft_log = fft_constraint_domain == 'log' and (l2_fft_lambdaTikhonov > 0 or l1_fft_softThreshold > 0 or l0_fft_hardThreshold > 0)
+        if fft_log:
+            object_phase_GPU = sync_object_phase(object_GPU, object_phase_GPU)
+        fft_GPU = log_object(object_GPU, object_phase_GPU) if fft_log else object_GPU
 
         if l2_fft_lambdaTikhonov > 0:
-            object_GPU = l2_fft_constraint(object_GPU, n_slice, l2_fft_lambdaTikhonov)
+            fft_GPU = l2_fft_constraint(fft_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, l2_fft_lambdaTikhonov).reshape(n_object_state, n_slice, Oy, Ox)
 
         if l1_fft_softThreshold > 0:
-            object_GPU = l1_fft_constraint(object_GPU, n_slice, l1_fft_softThreshold)
+            fft_GPU = l1_fft_constraint(fft_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, l1_fft_softThreshold).reshape(n_object_state, n_slice, Oy, Ox)
 
         if l0_fft_hardThreshold > 0:
-            object_GPU = l0_fft_constraint(object_GPU, n_slice, l0_fft_hardThreshold)
+            fft_GPU = l0_fft_constraint(fft_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, l0_fft_hardThreshold, keep_dc=fft_log).reshape(n_object_state, n_slice, Oy, Ox)
+
+        if fft_log:
+            object_phase_GPU = fft_GPU.imag
+            object_GPU = torch.exp(fft_GPU)
+        else:
+            object_GPU = fft_GPU
 
         if kz_regularization > 0:
             if adaptive_propagator:
@@ -1300,14 +1818,18 @@ def LSQML_engine(iter_max, s_O, s_P,
                 z_kernel = build_zblur_kernel(zblur_std, thickness_param.item(), device, object_GPU.dtype)
             object_GPU = zblur_constraint(object_GPU, z_kernel)
 
-        if FFT_phase_offset > 0 and i > iter_max * 2 / 3:
-            object_GPU = FFT_phase0_offset(object_GPU, n_slice, FFT_phase_offset)
+        if object_phase_update:
+            object_phase_GPU = sync_object_phase(object_GPU, object_phase_GPU)
 
         if rh_positive_phase:
-            object_GPU = rh_constraint(object_GPU, n_slice, rh_hardThreshold=0)
+            if object_phase_update:
+                object_phase_GPU = object_phase_GPU.clamp_min(0)
+                object_GPU = object_GPU.abs() * torch.exp(1j * object_phase_GPU)
+            else:
+                object_GPU = rh_constraint(object_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, rh_hardThreshold=0).reshape(n_object_state, n_slice, Oy, Ox)
 
         if POA:
-            object_GPU = POA_constraint(object_GPU)
+            object_GPU = torch.exp(1j * object_phase_GPU) if object_phase_update else POA_constraint(object_GPU)
 
         if adaptive_propagator:
             with torch.no_grad():
@@ -1338,11 +1860,23 @@ def LSQML_engine(iter_max, s_O, s_P,
     print('')
     gpu_time = time.time() - start_time
 
+    if FFT_phase_offset:
+        object_GPU = FFT_phase0_offset(object_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, FFT_phase_offset).reshape(n_object_state, n_slice, Oy, Ox)
+        print_and_log(f'FFT phase offset of {FFT_phase_offset} rad added to the zero frequency of every object slice (final result)')
+        if object_phase_update:
+            object_phase_GPU = sync_object_phase(object_GPU, object_phase_GPU)
 
     msLSQML_Obj = np.array(object_GPU.cpu())
+    if n_object_state == 1:
+        msLSQML_Obj = msLSQML_Obj[0]
+    Obj_phase = None
+    if object_phase_update:
+        Obj_phase = np.array(object_phase_GPU.cpu())
+        if n_object_state == 1:
+            Obj_phase = Obj_phase[0]
     msLSQML_Prb = np.array(proben_GPU.cpu())
     # Prb_EW = np.array(psi[0][0].cpu())
-    Prb_EW = np.array(psi.sum(axis=0).mean(axis=0).cpu())
+    Prb_EW = np.array((occupancy_sqrt_5D * psi).sum(dim=(0, 1)).mean(dim=0).cpu())
     msLSQML_err = np.array(err.cpu())
     Obj_LSQ_step = np.array(Obj_LSQ_step.cpu())
     Prb_LSQ_step = np.array(Prb_LSQ_step.cpu())
@@ -1382,7 +1916,9 @@ def LSQML_engine(iter_max, s_O, s_P,
             print_and_log(f'Final Tilt y Spatial Mean: {app_parameters["theta_y"].mean():.6f} mrad')
         # print_and_log(f'Final Newton Decrement: {app_parameters["newton_decrement_history"][-1]:.3e}')
 
-    return msLSQML_Obj, msLSQML_Prb, Prb_EW, msLSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset, cbed_comparison, app_parameters
+    opr_parameters = collect_opr_parameters(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU, sy, sx, n_opr_mode, s_opr, opr_start_iteration, opr_smooth_sigma)
+
+    return msLSQML_Obj, msLSQML_Prb, Prb_EW, msLSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset, cbed_comparison, app_parameters, opr_parameters, Obj_phase
 
 
 
@@ -1405,13 +1941,21 @@ def ePIE_engine(iter_max, s_O, s_P,
                 probe_fit=False,
                 probe_support_mask=False,
                 object_all_states=False,
+                object_state_occupancy=None,
+                object_state_start_iteration=None, # object states are kept identical (single-state model) before this iteration, then separated
+                object_state_init_noise=1e-2,      # rad, random phase std. added to the object states beyond the first when they are separated
+                object_state_coupling=0,           # 0-1, every iteration pulls the object states towards their occupancy-weighted mean, 0 = off
                 s_apc_theta=0,
                 s_apc_thickness=0,
                 apc_start_iteration=None,
                 s_position_correction=0,
                 pc_start_iteration=None,
-                pc_interval=5,     
+                pc_interval=5,
                 subpixel_position=True,
+                n_opr_mode=0,
+                s_opr=0.5,
+                opr_start_iteration=None,
+                opr_smooth_sigma=0,
                 POA=False,
                 l2_fft_lambdaTikhonov=0,
                 l1_fft_softThreshold=0,
@@ -1419,8 +1963,19 @@ def ePIE_engine(iter_max, s_O, s_P,
                 kz_regularization=0,
                 zblur_std=0,
                 rh_positive_phase=False,
-                FFT_phase_offset=0,
+                FFT_phase_offset=None,
+                object_phase_update=False,   # True: the object phase is updated directly (O = A exp(i phi), chain rule) and kept unwrapped
+                fft_constraint_domain='complex',   # 'complex': L2/L1/L0 Fourier constraints on the object, 'log': on log O = ln A + i*phi with the unwrapped phase (needs object_phase_update)
+                show_results=None,           # display mode of the figures of the engine (position clusters, error at interruption), None = mode of the run
                 ):
+    """Multislice mixed-state ptychography by the extended ptychographic iterative engine (ePIE / rPIE).
+
+    Block-wise ePIE updates of the object and probe; alpha_O, alpha_P > 0 switch to the regularized rPIE update.
+    Inputs and options are the same as LSQML_engine (without the LSQ step epsilons e_g, e_LSQ).
+    Returns object, probe, probe exit waves, error history, mean position shift history, corrected posset,
+    CBED comparison, adaptive propagator parameters, OPR parameters and the unwrapped object phase (None if
+    object_phase_update is off).
+    """
 
     if device is None:
         if torch.cuda.is_available():
@@ -1432,7 +1987,10 @@ def ePIE_engine(iter_max, s_O, s_P,
     
     sy, sx, dy, dx = data_4D.shape
     n_state = proben0.shape[0]
-    n_slice = objectn.shape[0]
+    if objectn.ndim == 3:
+        objectn = objectn[None]
+    n_object_state = objectn.shape[0]
+    n_slice = objectn.shape[1]
     N_pos = sy * sx
 
     if n_block is None:
@@ -1443,15 +2001,33 @@ def ePIE_engine(iter_max, s_O, s_P,
 
     position_correction = s_position_correction > 0
 
+    opr = n_opr_mode > 0
+
     # if s_position_correction > 0:
     #     subpixel_position = True
+
+    if fft_constraint_domain not in ('complex', 'log'):
+        raise ValueError("fft_constraint_domain must be 'complex' or 'log'")
+    if fft_constraint_domain == 'log' and not object_phase_update:
+        raise ValueError("fft_constraint_domain = 'log' needs object_phase_update = True (the wrapped phase has 2*pi jumps)")
 
     if pc_start_iteration is None:
         pc_start_iteration = 0.25 * iter_max
     if apc_start_iteration is None:
         apc_start_iteration = 0.25 * iter_max
+    if opr_start_iteration is None:
+        opr_start_iteration = 0.25 * iter_max
 
     pc_start_iteration = int(np.ceil(pc_start_iteration))
+    opr_start_iteration = int(np.ceil(opr_start_iteration))
+    if object_state_start_iteration is None:
+        object_state_start_iteration = 0.25 * iter_max
+    object_state_start_iteration = int(np.ceil(object_state_start_iteration))
+
+    if object_state_occupancy is None:
+        object_state_occupancy = np.ones(n_object_state)
+    object_state_occupancy = np.asarray(object_state_occupancy, dtype=np.float32).ravel()
+    object_state_occupancy = object_state_occupancy / object_state_occupancy.sum()
 
     if detector_mask is None:
         detector_mask = np.ones((dy, dx), dtype=np.float32)
@@ -1483,9 +2059,19 @@ def ePIE_engine(iter_max, s_O, s_P,
     print_and_log(f'    Object FFT LambdaTikhonov (L2): {l2_fft_lambdaTikhonov}')
     print_and_log(f'    Object FFT SoftThreshold (L1): {l1_fft_softThreshold}')
     print_and_log(f'    Object FFT HardThreshold (L0): {l0_fft_hardThreshold}')
+    print_and_log(f'    Object FFT Constraint Domain: {fft_constraint_domain}')
     print_and_log(f'    Object kz Regularization: {kz_regularization}')
     print_and_log(f'    Object zblur Std: {zblur_std} Å')
     print_and_log(f'    Object FFT phase offset: {FFT_phase_offset}')
+    print_and_log(f'    Direct Object Phase Update: {object_phase_update}')
+    if n_object_state > 1:
+        print_and_log(f'')
+        print_and_log(f'Object Mixed States Activited:')
+        print_and_log(f'    Object States: {n_object_state}')
+        print_and_log(f'    Object State Occupancies: {np.round(object_state_occupancy, 4).tolist()}')
+        print_and_log(f'    Start for Separating Object States: {object_state_start_iteration}th iteration')
+        print_and_log(f'    Object State Phase Noise at Separation: {object_state_init_noise} rad')
+        print_and_log(f'    Object State Coupling: {object_state_coupling}')
     if adaptive_propagator:
         print_and_log(f'')
         print_and_log(f'Adaptive Propagator Activited:')
@@ -1499,6 +2085,13 @@ def ePIE_engine(iter_max, s_O, s_P,
         print_and_log(f'    Start for Position Correction: {pc_start_iteration}th iteration')
         print_and_log(f'    Interval for Position Correction: every {pc_interval} iterations')
         print_and_log(f'    Sub-pixel Probe Shift: {subpixel_position}')
+    if opr:
+        print_and_log(f'')
+        print_and_log(f'Orthogonal Probe Relaxation (OPR) Activited:')
+        print_and_log(f'    Number of OPR Modes: {n_opr_mode}')
+        print_and_log(f'    Step for OPR: {s_opr}')
+        print_and_log(f'    Start for OPR: {opr_start_iteration}th iteration')
+        print_and_log(f'    Smoothing Sigma of OPR Weights: {opr_smooth_sigma} scan pixels')
 
     wavelength = calculate_wavelength(Voltage)
     propagators = np.fft.fftshift(np.exp(-1j*2*np.pi/wavelength*0.5*slice_thickness*k_theta**2))
@@ -1509,6 +2102,15 @@ def ePIE_engine(iter_max, s_O, s_P,
     object_GPU = torch.from_numpy(objectn.astype(np.complex64)).to(device)
     posset_GPU = torch.from_numpy(posset.astype(np.float32)).to(device)
     propagators_GPU = torch.from_numpy(propagators.astype(np.complex64)).to(device)
+
+    occupancy_GPU = torch.from_numpy(object_state_occupancy).to(device)
+    occupancy_sqrt = occupancy_GPU.sqrt() if n_object_state > 1 else None
+    occupancy_5D = occupancy_GPU.view(-1, 1, 1, 1, 1)
+    occupancy_sqrt_5D = occupancy_GPU.sqrt().view(-1, 1, 1, 1, 1)
+
+    opr_modes_GPU = None             # initialized from the dominant probe state at opr_start_iteration
+    opr_weights_GPU = None
+    opr_scale_GPU = None
 
     if adaptive_propagator:
         theta_x_map = torch.zeros((sy, sx), dtype=torch.float32, device=device)
@@ -1523,7 +2125,9 @@ def ePIE_engine(iter_max, s_O, s_P,
         prop_tilt_c = torch.zeros((sy * sx, 2), dtype=torch.float32, device=device)
         prop_thick_sum = torch.zeros(3, dtype=torch.float32, device=device)
 
-    _, Oy, Ox = object_GPU.shape
+    _, _, Oy, Ox = object_GPU.shape
+    n_obj_2D = n_object_state * n_slice          # object states x slices, for the slice-wise 2D constraints
+    object_phase_GPU = object_GPU.angle() if object_phase_update else None   # unwrapped object phase
     y_ind = torch.arange(dy, device=device, dtype=torch.int32)
     x_ind = torch.arange(dx, device=device, dtype=torch.int32)
 
@@ -1545,7 +2149,7 @@ def ePIE_engine(iter_max, s_O, s_P,
         basis, apeture_mask = build_pupil_phase_basis(dy, dx, alpha, aperture_radius, device)
 
     if position_clustering:
-        spatial_blocks = scan_position_clustering(posset_GPU, n_block, device=device, plot_cluster=plot_cluster)
+        spatial_blocks = scan_position_clustering(posset_GPU, n_block, device=device, plot_cluster=plot_cluster, show_results=show_results)
 
 
     start_time = time.time()
@@ -1581,11 +2185,16 @@ def ePIE_engine(iter_max, s_O, s_P,
             posset_shuffled = posset_GPU[idx]
             posset_blocks = list(torch.tensor_split(posset_shuffled, n_block, dim=0))
         if probe_orthog_constr:
-            proben_GPU = probe_orthogonalization(proben_GPU, n_state, device=device)
+            if opr_modes_GPU is not None and n_state > 1:      # OPR running: state 0 carries the OPR variation, orthogonalize states 1.. only
+                proben_GPU[1:] = probe_orthogonalization(proben_GPU[1:], n_state - 1, device=device)
+            else:
+                proben_GPU = probe_orthogonalization(proben_GPU, n_state, device=device)
         if sorting_probe:
-            intensities = proben_GPU.abs().pow(2).sum(dim=(-2, -1))
-            intensities_order = torch.argsort(intensities, descending=True)
-            proben_GPU = proben_GPU[intensities_order]
+            proben_GPU = sort_probe_states(proben_GPU, keep_first=opr_modes_GPU is not None)
+
+        opr_active = opr and i >= opr_start_iteration
+        if opr_active and opr_modes_GPU is None:
+            opr_modes_GPU, opr_weights_GPU, opr_scale_GPU = initialize_opr_modes(proben_GPU[0], n_opr_mode, N_pos)
 
         for pos_block in posset_blocks:
             b_size = pos_block.shape[0]
@@ -1595,7 +2204,8 @@ def ePIE_engine(iter_max, s_O, s_P,
             ind_y = (pos_block[:, 2][:, None, None] + y_ind[None, :, None]).to(dtype=torch.int32)
             ind_x = (pos_block[:, 3][:, None, None] + x_ind[None, None, :]).to(dtype=torch.int32)
             indice = ind_y * Ox + ind_x
-            Illuminated_patches = object_GPU[:, ind_y, ind_x]
+            # (n_slice, M, 1, B, dy, dx): broadcasts against the waves (M, S, B, dy, dx) of all object / probe state pairs
+            Illuminated_patches = object_GPU[:, :, ind_y, ind_x].transpose(0, 1).unsqueeze(2)
             amplitudes_patches = data_4D_sqrt_GPU[poss_1D]
             amplitudes_patches *= detector_mask_GPU
 
@@ -1607,16 +2217,17 @@ def ePIE_engine(iter_max, s_O, s_P,
                 propagators_block = propagators_GPU.unsqueeze(0).expand(b_size, dy, dx)
 
             ramp = subpixel_ramp(pos_block[:, 2], pos_block[:, 3], dy, dx, device) if subpixel_position else None
-            Prb_ms = [subpixel_shift_probe(proben_GPU, ramp, b_size)]
+            opr_variation = opr_block_variation(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, poss_1D.long(), proben_GPU[0]) if opr_active else None
+            Prb_ms = [build_block_probe(proben_GPU, ramp, b_size, occupancy_sqrt, opr_variation)]
             for s in range(n_slice):
-                psi = Prb_ms[s] * Illuminated_patches[s].unsqueeze(0)
+                psi = Prb_ms[s] * Illuminated_patches[s]
                 if s != n_slice - 1:
-                    psifft = fft2(psi, dim=(2, 3))
-                    psifft *= propagators_block[None, :, :, :]
-                    Prb_ms.append(ifft2(psifft, dim=(2, 3)))
+                    psifft = fft2(psi, dim=(-2, -1))
+                    psifft *= propagators_block
+                    Prb_ms.append(ifft2(psifft, dim=(-2, -1)))
 
-            psi_fft = fftshift(fft2(psi, dim=(2, 3)), dim=(2, 3))
-            a_psi_fft = psi_fft.abs().pow(2).sum(dim=0).sqrt()
+            psi_fft = fftshift(fft2(psi, dim=(-2, -1)), dim=(-2, -1))
+            a_psi_fft = sum_states(psi_fft.abs().pow(2)).sqrt()
             if fit_tilt or fit_thickness:
                 accumulate_adaptive_propagator(
                     prop_tilt_g, prop_tilt_H, prop_tilt_c, prop_thick_sum,
@@ -1653,40 +2264,48 @@ def ePIE_engine(iter_max, s_O, s_P,
 
             chi_fft_R *= detector_mask_GPU
 
-            chi_fft = psi_fft * chi_fft_R.unsqueeze(0).to(torch.complex64)
-            chi = ifft2(ifftshift(chi_fft, dim=(2, 3)), dim=(2, 3))
+            chi_fft = psi_fft * chi_fft_R.to(torch.complex64)
+            chi = ifft2(ifftshift(chi_fft, dim=(-2, -1)), dim=(-2, -1))
 
 
             for sr in range(n_slice - 1, -1, -1):
                 if sr != n_slice - 1:
-                    chi_fft = fft2(chi, dim=(2, 3))
-                    chi_fft /= propagators_block[None, :, :, :]
-                    chi = ifft2(chi_fft, dim=(2, 3))
+                    chi_fft = fft2(chi, dim=(-2, -1))
+                    chi_fft /= propagators_block
+                    chi = ifft2(chi_fft, dim=(-2, -1))
+                patch_sr = Illuminated_patches[sr]                                   # (M,1,B,dy,dx)
+                # object update, all object states at once: (M,B,dy,dx) -> (M,Oy,Ox)
                 if object_all_states:
-                    P_abs2 = Prb_ms[sr].abs().pow(2).sum(dim=0)
+                    P_abs2 = Prb_ms[sr].abs().pow(2).sum(dim=1)
                 else:
-                    P_abs2 = Prb_ms[sr][0].abs().pow(2)
+                    P_abs2 = Prb_ms[sr][:, 0].abs().pow(2)
                 P_max = P_abs2.amax(dim=(-2, -1), keepdim=True)
                 P_norm = alpha_O * P_abs2 + (1 - alpha_O) * P_max
                 if object_all_states:
-                    dObj_i = (chi * Prb_ms[sr].conj()).sum(dim=0) / P_norm
+                    dObj_i = (chi * Prb_ms[sr].conj()).sum(dim=1) / P_norm
                 else:
-                    dObj_i = chi[0] * Prb_ms[sr][0].conj() / P_norm
-                dObj = torch.zeros((Oy, Ox), dtype=torch.complex64, device=device)
-                dObj = dObj.ravel().index_add_(0, indice.ravel(), dObj_i.ravel()).reshape((Oy, Ox))
-                object_GPU[sr] += s_O * dObj / b_size
-                gPrb_i = chi * Illuminated_patches[sr].unsqueeze(0).conj()
+                    dObj_i = chi[:, 0] * Prb_ms[sr][:, 0].conj() / P_norm
+                dObj = torch.zeros((n_object_state, Oy * Ox), dtype=torch.complex64, device=device)
+                dObj = dObj.index_add_(1, indice.ravel(), dObj_i.reshape(n_object_state, -1)).reshape((n_object_state, Oy, Ox))
+                if object_phase_update:
+                    object_GPU[:, sr], object_phase_GPU[:, sr] = object_phase_step(object_GPU[:, sr], object_phase_GPU[:, sr], s_O * dObj / b_size)
+                else:
+                    object_GPU[:, sr] += s_O * dObj / b_size
+                gPrb_i = chi * patch_sr.conj()
                 if sr == 0:
-                    O_abs2 = Illuminated_patches[sr].abs().pow(2)
+                    # d(wave_lk)/dP_k = sqrt(w_l) O_l, summed over the object states
+                    O_abs2 = (occupancy_5D * patch_sr.abs().pow(2)).sum(dim=(0, 1))   # (B,dy,dx)
                     O_max = O_abs2.amax(dim=(-2, -1), keepdim=True)
                     O_norm = alpha_P * O_abs2 + (1 - alpha_P) * O_max
-                    dPrb_i = gPrb_i / O_norm.unsqueeze(0)
+                    dPrb_i = (occupancy_sqrt_5D * gPrb_i).sum(dim=0) / O_norm.unsqueeze(0)
                     dPrb = subpixel_unshift_sum(dPrb_i, ramp)
+                    if opr_active:
+                        opr_modes_GPU, opr_weights_GPU, opr_scale_GPU = opr_update(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, poss_1D.long(), subpixel_unshift(dPrb_i[0], ramp), s_opr, proben_GPU[0])
                     proben_GPU += s_P * dPrb / b_size
                 chi = gPrb_i
 
             I_m = amplitudes_patches.pow(2)
-            I_c = psi_fft.abs().pow(2).sum(dim=0)
+            I_c = sum_states(psi_fft.abs().pow(2))
             A_c = I_c.sqrt()
             m = detector_mask_GPU
 
@@ -1708,13 +2327,7 @@ def ePIE_engine(iter_max, s_O, s_P,
         if torch.isnan(err_u / err_d):
             print('')
             print('Interrupted')
-            plt.figure(figsize=(6, 4))
-            plt.semilogy(range(len(err[:i].cpu())), err[:i].cpu(), color='red')
-            plt.xlabel('Iteration')
-            plt.ylabel('Error')
-            plt.title('Convergence Curve at Interruption', color='red')
-            plt.tight_layout()
-            plt.show()
+            interrupted_error_plot(err[:i].cpu().numpy(), show_results=show_results)
             raise ValueError('err is NaN. Try using different values of s_O and s_P')
 
         err[i] = err_u / err_d
@@ -1723,17 +2336,34 @@ def ePIE_engine(iter_max, s_O, s_P,
 
         posset_GPU = torch.cat(posset_blocks, dim=0)
 
+        if n_object_state > 1:
+            object_GPU = object_states_constraint(object_GPU, occupancy_GPU, i + 1, object_state_start_iteration, object_state_init_noise, object_state_coupling)
+
+        if opr_active:
+            opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU = opr_finalize(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU, sy, sx, smooth_sigma=opr_smooth_sigma)
         if probe_fit:
-            for ns in range(n_state):
-                proben_GPU[ns] = fit_probe_with_aberration(proben_GPU[ns], wavelength, basis, apeture_mask, device=device)['probe_fit']
+            # only the dominant (coherent) probe state is an aberrated aperture, the other mixed states are not
+            proben_GPU[0] = fit_probe_with_aberration(proben_GPU[0], wavelength, basis, apeture_mask, device=device)['probe_fit']
         if probe_support_mask and i > iter_max/4:
             proben_GPU = apply_probe_support_mask(proben_GPU, apeture_mask)
+            if opr_active:
+                opr_modes_GPU, opr_weights_GPU = orthonormalize_modes(apply_probe_support_mask(opr_modes_GPU, apeture_mask), opr_weights_GPU)
+        # Fourier constraints act on the complex object, or on log O = ln A + i*phi (unwrapped phase)
+        fft_log = fft_constraint_domain == 'log' and (l2_fft_lambdaTikhonov > 0 or l1_fft_softThreshold > 0 or l0_fft_hardThreshold > 0)
+        if fft_log:
+            object_phase_GPU = sync_object_phase(object_GPU, object_phase_GPU)
+        fft_GPU = log_object(object_GPU, object_phase_GPU) if fft_log else object_GPU
         if l2_fft_lambdaTikhonov > 0:
-            object_GPU = l2_fft_constraint(object_GPU, n_slice, l2_fft_lambdaTikhonov)
+            fft_GPU = l2_fft_constraint(fft_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, l2_fft_lambdaTikhonov).reshape(n_object_state, n_slice, Oy, Ox)
         if l1_fft_softThreshold > 0:
-            object_GPU = l1_fft_constraint(object_GPU, n_slice, l1_fft_softThreshold)
+            fft_GPU = l1_fft_constraint(fft_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, l1_fft_softThreshold).reshape(n_object_state, n_slice, Oy, Ox)
         if l0_fft_hardThreshold > 0:
-            object_GPU = l0_fft_constraint(object_GPU, n_slice, l0_fft_hardThreshold)
+            fft_GPU = l0_fft_constraint(fft_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, l0_fft_hardThreshold, keep_dc=fft_log).reshape(n_object_state, n_slice, Oy, Ox)
+        if fft_log:
+            object_phase_GPU = fft_GPU.imag
+            object_GPU = torch.exp(fft_GPU)
+        else:
+            object_GPU = fft_GPU
         if kz_regularization > 0:
             if adaptive_propagator:
                 Wz = build_kz_filter(Oy, Ox, n_slice, kz_regularization * slice_thickness / thickness_param.item(), device)
@@ -1742,12 +2372,16 @@ def ePIE_engine(iter_max, s_O, s_P,
             if adaptive_propagator:
                 z_kernel = build_zblur_kernel(zblur_std, thickness_param.item(), device, object_GPU.dtype)
             object_GPU = zblur_constraint(object_GPU, z_kernel)
-        if FFT_phase_offset > 0 and i > iter_max * 2 / 3:
-            object_GPU = FFT_phase0_offset(object_GPU, n_slice, FFT_phase_offset)
+        if object_phase_update:
+            object_phase_GPU = sync_object_phase(object_GPU, object_phase_GPU)
         if rh_positive_phase:
-            object_GPU = rh_constraint(object_GPU, n_slice, rh_hardThreshold=0)
+            if object_phase_update:
+                object_phase_GPU = object_phase_GPU.clamp_min(0)
+                object_GPU = object_GPU.abs() * torch.exp(1j * object_phase_GPU)
+            else:
+                object_GPU = rh_constraint(object_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, rh_hardThreshold=0).reshape(n_object_state, n_slice, Oy, Ox)
         if POA:
-            object_GPU = POA_constraint(object_GPU)
+            object_GPU = torch.exp(1j * object_phase_GPU) if object_phase_update else POA_constraint(object_GPU)
 
         if adaptive_propagator:
             with torch.no_grad():
@@ -1775,10 +2409,22 @@ def ePIE_engine(iter_max, s_O, s_P,
 
     print('')
     gpu_time = time.time() - start_time
+    if FFT_phase_offset:
+        object_GPU = FFT_phase0_offset(object_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, FFT_phase_offset).reshape(n_object_state, n_slice, Oy, Ox)
+        print_and_log(f'FFT phase offset of {FFT_phase_offset} rad added to the zero frequency of every object slice (final result)')
+        if object_phase_update:
+            object_phase_GPU = sync_object_phase(object_GPU, object_phase_GPU)
     ePIE_Obj = np.array(object_GPU.cpu())
+    if n_object_state == 1:
+        ePIE_Obj = ePIE_Obj[0]
+    Obj_phase = None
+    if object_phase_update:
+        Obj_phase = np.array(object_phase_GPU.cpu())
+        if n_object_state == 1:
+            Obj_phase = Obj_phase[0]
     ePIE_Prb = np.array(proben_GPU.cpu())
     # Prb_EW = np.array(psi[0][0].cpu())
-    Prb_EW = np.array(psi.sum(axis=0).mean(axis=0).cpu())
+    Prb_EW = np.array((occupancy_sqrt_5D * psi).sum(dim=(0, 1)).mean(dim=0).cpu())
     ePIE_err = np.array(err.cpu())
     pc_mean_shift = np.array((pc_shift / sy / sx).cpu())
     cbed_comparison = np.stack([amplitudes_patches[0].cpu(), a_psi_fft[0].cpu(), amplitudes_patches[-1].cpu(), a_psi_fft[-1].cpu()])
@@ -1816,5 +2462,86 @@ def ePIE_engine(iter_max, s_O, s_P,
             print_and_log(f'Final Tilt y Spatial Mean: {app_parameters["theta_y"].mean():.6f} mrad')
         # print_and_log(f'Final Newton Decrement: {app_parameters["newton_decrement_history"][-1]:.3e}')
 
-    return ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset, cbed_comparison, app_parameters
+    opr_parameters = collect_opr_parameters(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU, sy, sx, n_opr_mode, s_opr, opr_start_iteration, opr_smooth_sigma)
 
+    return ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset, cbed_comparison, app_parameters, opr_parameters, Obj_phase
+
+
+
+
+def calculate_iterPtycho_CBED(objectn, proben, posset, pos_ids, Voltage, slice_thickness, k_theta,
+                              object_state_occupancy=None,
+                              subpixel_position=True,
+                              app_parameters=None,
+                              opr_parameters=None,
+                              device=None,
+                              chunk=64,
+                              ):
+    """CBED intensities (n, dy, dx) calculated from a finished reconstruction at the scan positions pos_ids.
+
+    Same forward model as LSQML_engine / ePIE_engine: mixed-state probe (with the OPR variation of the dominant state
+    when opr_parameters is given), sub-pixel shift, multislice propagation (with the local tilts and the optimized slice
+    thickness when app_parameters is given), mixed-state object, incoherent sum over all states.
+    objectn: (n_slice, Oy, Ox) or (n_object_state, n_slice, Oy, Ox); proben: (n_state, dy, dx) as returned by the engine;
+    posset: the (corrected) positions returned by the engine; pos_ids: scan position indices iy*sx + ix.
+    """
+    if device is None:
+        device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+    objectn = np.asarray(objectn)
+    if objectn.ndim == 3:
+        objectn = objectn[None]
+    n_object_state, n_slice, Oy, Ox = objectn.shape
+    n_state, dy, dx = proben.shape
+    pos_ids = np.asarray(pos_ids, dtype=np.int64)
+
+    row_of = np.empty(int(posset[:, 4].max()) + 1, dtype=np.int64)
+    row_of[posset[:, 4].astype(np.int64)] = np.arange(posset.shape[0])
+    pos_sel = torch.from_numpy(posset[row_of[pos_ids]].astype(np.float32)).to(device)
+
+    object_GPU = torch.from_numpy(objectn.astype(np.complex64)).to(device)
+    proben_GPU = torch.from_numpy(np.asarray(proben).astype(np.complex64)).to(device)
+    occupancy_sqrt = None
+    if n_object_state > 1:
+        occ = np.ones(n_object_state) if object_state_occupancy is None else np.asarray(object_state_occupancy, dtype=np.float64)
+        occupancy_sqrt = torch.from_numpy(np.sqrt(occ / occ.sum()).astype(np.float32)).to(device)
+
+    wavelength = calculate_wavelength(Voltage)
+    k_theta_GPU = torch.as_tensor(k_theta, dtype=torch.float32, device=device)
+    if app_parameters is not None:
+        thickness = torch.tensor(float(app_parameters['slice_thickness']), dtype=torch.float32, device=device)
+        theta_x_all = torch.as_tensor(app_parameters['theta_x'], dtype=torch.float32, device=device).reshape(-1)
+        theta_y_all = torch.as_tensor(app_parameters['theta_y'], dtype=torch.float32, device=device).reshape(-1)
+    else:
+        propagator = torch.from_numpy(np.fft.fftshift(np.exp(-1j*2*np.pi/wavelength*0.5*slice_thickness*k_theta**2)).astype(np.complex64)).to(device)
+
+    if opr_parameters is not None:
+        K = opr_parameters['opr_modes'].shape[0]
+        opr_modes = torch.from_numpy(opr_parameters['opr_modes'].astype(np.complex64)).to(device)
+        opr_weights = torch.from_numpy(opr_parameters['opr_weights'].reshape(-1, K).astype(np.complex64)).to(device)
+        opr_scale = torch.from_numpy(opr_parameters['opr_scale'].reshape(-1).astype(np.float32)).to(device)
+
+    y_ind = torch.arange(dy, device=device, dtype=torch.int32)
+    x_ind = torch.arange(dx, device=device, dtype=torch.int32)
+    out = []
+    with torch.no_grad():
+        for c0 in range(0, len(pos_ids), chunk):
+            pos_block = pos_sel[c0:c0+chunk]
+            ids = torch.from_numpy(pos_ids[c0:c0+chunk]).to(device)
+            b_size = pos_block.shape[0]
+            ind_y = (pos_block[:, 2][:, None, None] + y_ind[None, :, None]).to(dtype=torch.int32)
+            ind_x = (pos_block[:, 3][:, None, None] + x_ind[None, None, :]).to(dtype=torch.int32)
+            patches = object_GPU[:, :, ind_y, ind_x].transpose(0, 1).unsqueeze(2)
+            if app_parameters is not None:
+                propagators_block = build_adaptive_propagator(k_theta_GPU, theta_x_all[ids], theta_y_all[ids], thickness, wavelength, dy, dx, device)
+            else:
+                propagators_block = propagator.unsqueeze(0).expand(b_size, dy, dx)
+            ramp = subpixel_ramp(pos_block[:, 2], pos_block[:, 3], dy, dx, device) if subpixel_position else None
+            opr_variation = opr_block_variation(opr_modes, opr_weights, opr_scale, ids, proben_GPU[0]) if opr_parameters is not None else None
+            psi = build_block_probe(proben_GPU, ramp, b_size, occupancy_sqrt, opr_variation)
+            for s in range(n_slice):
+                psi = psi * patches[s]
+                if s != n_slice - 1:
+                    psi = ifft2(fft2(psi, dim=(-2, -1)) * propagators_block, dim=(-2, -1))
+            psi_fft = fftshift(fft2(psi, dim=(-2, -1)), dim=(-2, -1))
+            out.append(sum_states(psi_fft.abs().pow(2)).cpu().numpy())
+    return np.concatenate(out, axis=0)

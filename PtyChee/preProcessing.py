@@ -12,6 +12,12 @@ from .utils import print_and_log
 
 
 def realSpace_bin(data_4D, scan_step, bin_factor):
+    """Bin the scan (real-space) dimensions of a 4D-STEM dataset by summing bin_factor x bin_factor scan positions.
+
+    data_4D: (sy, sx, dy, dx), sy and sx must be divisible by bin_factor.
+    scan_step: Å/pixel of the input scan, multiplied by bin_factor.
+    Returns the binned data (sy/bin_factor, sx/bin_factor, dy, dx) and the new scan step.
+    """
     time_i0 = time.time()
 
     sy, sx, dy, dx = data_4D.shape
@@ -30,6 +36,11 @@ def realSpace_bin(data_4D, scan_step, bin_factor):
 
 
 def recipSpace_bin(data_4D, bin_factor):
+    """Bin the detector (reciprocal-space) dimensions of a 4D-STEM dataset by summing bin_factor x bin_factor pixels.
+
+    data_4D: (sy, sx, dy, dx), dy and dx must be divisible by bin_factor.
+    Returns the binned data (sy, sx, dy/bin_factor, dx/bin_factor).
+    """
     time_i0 = time.time()
 
     sy, sx, dy, dx = data_4D.shape
@@ -49,6 +60,10 @@ def recipSpace_bin(data_4D, bin_factor):
 
 
 def recipSpace_pad(data_4D, pad_pixels):
+    """Zero-pad every diffraction pattern by pad_pixels on each side of the detector.
+
+    Returns data of shape (sy, sx, dy + 2*pad_pixels, dx + 2*pad_pixels).
+    """
     time_i0 = time.time()
 
     sy, sx, dy, dx = data_4D.shape 
@@ -62,6 +77,13 @@ def recipSpace_pad(data_4D, pad_pixels):
 
 
 def realSpace_interpolation(data_4D, scan_step, interp_factor, block_size=32):
+    """Fourier interpolation of the scan (real-space) dimensions by interp_factor.
+
+    The FFT along (sy, sx) is zero-padded (interp_factor >= 1) or cropped (interp_factor < 1) and transformed back,
+    detector pixels are processed in block_size x block_size blocks to limit memory. Integer input is rounded and
+    clipped to its dtype range. scan_step is divided by interp_factor.
+    Returns the interpolated data (round(sy*interp_factor), round(sx*interp_factor), dy, dx) and the new scan step.
+    """
     time_i0 = time.time()
 
     data_4D = torch.as_tensor(data_4D, device='cpu')
@@ -120,6 +142,13 @@ def realSpace_interpolation(data_4D, scan_step, interp_factor, block_size=32):
 
 
 def recipSpace_interpolation(data_4D, interp_factor, block_size=32):
+    """Fourier interpolation of the detector (reciprocal-space) dimensions by interp_factor.
+
+    The FFT along (dy, dx) is zero-padded (interp_factor >= 1) or cropped (interp_factor < 1) and transformed back,
+    scan positions are processed in block_size x block_size blocks to limit memory. Integer input is rounded and
+    clipped to its dtype range.
+    Returns the interpolated data (sy, sx, round(dy*interp_factor), round(dx*interp_factor)).
+    """
     time_i0 = time.time()
 
     data_4D = torch.as_tensor(data_4D, device='cpu')

@@ -8,14 +8,32 @@ import numpy as np
 import time
 import torch
 from torch.fft import fft2, ifft2, fftshift, ifftshift
-from scipy import fft as sfft
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 from .utils import print_and_log, log_to_file, Chi_defocus, annular_mask, r_map
 
 
+def _np_fft2_shift(a, axes):
+    """fftshift(fft2(a)) over two axes of a numpy array, computed by torch on the CPU (multithreaded), numpy result."""
+    # fftshift(fft2(a)) over two axes of a numpy array, computed by torch on the CPU (multithreaded), numpy result
+    a = torch.from_numpy(np.ascontiguousarray(a))
+    return fftshift(fft2(a, dim=axes), dim=axes).numpy()
+
+
+def _np_ifft2_ishift(a, axes):
+    """ifft2(ifftshift(a)) over two axes of a numpy array, computed by torch on the CPU (multithreaded), numpy result."""
+    # ifft2(ifftshift(a)) over two axes of a numpy array, computed by torch on the CPU (multithreaded), numpy result
+    a = torch.from_numpy(np.ascontiguousarray(a))
+    return ifft2(ifftshift(a, dim=axes), dim=axes).numpy()
+
+
 
 def p_fft(data_4D, clamp=False, chunk_bytes=2**28):
+    """FFT of a 4D-STEM dataset along the scan dimensions (sy, sx) -> (p'_y, p'_x), centred by fftshift.
+
+    The detector rows are processed in chunks of at most chunk_bytes (low peak memory); clamp=True sets negative
+    counts to 0 chunk by chunk. Returns a complex64 array (sy, sx, dy, dx).
+    """
     # FFT along (sy, sx) -> (p_y, p_x), centred by fftshift (complex64).
     # The detector dimensions are processed in chunks (low peak memory), negative values can be clamped chunk by chunk.
     time_i0 = time.time()
@@ -27,7 +45,7 @@ def p_fft(data_4D, clamp=False, chunk_bytes=2**28):
         block = np.array(data_4D[:, :, i:i+step], dtype=np.float32)
         if clamp:
             np.maximum(block, 0, out=block)
-        data_fft[:, :, i:i+step] = sfft.fftshift(sfft.fft2(block, axes=(0, 1), workers=-1), axes=(0, 1))
+        data_fft[:, :, i:i+step] = _np_fft2_shift(block, (0, 1))
 
     time_ie = time.time()-time_i0
     print_and_log(f'fft along p finished in {time_ie} s')
@@ -37,6 +55,7 @@ def p_fft(data_4D, clamp=False, chunk_bytes=2**28):
 
 
 def rP_ifft(data_4D):
+    """Inverse FFT of a 4D array along the detector dimensions (dy, dx), after ifftshift (torch on the CPU)."""
     time_i0 = time.time()
 
     data_4D = torch.from_numpy(data_4D)#.to(device)
@@ -50,6 +69,7 @@ def rP_ifft(data_4D):
 
 
 def r_fft(data_4D):
+    """FFT of a 4D array along the detector dimensions (dy, dx), centred by fftshift (torch on the CPU)."""
     time_i0 = time.time()
 
     data_4D = torch.from_numpy(data_4D)#.to(device)
@@ -63,6 +83,7 @@ def r_fft(data_4D):
 
 
 def calculate_pPrime_calibration(scan_step, data_shape):
+    """Pixel sizes (1/Å) of the spatial frequency p' conjugate to the scan: 1/(scan_step*sy), 1/(scan_step*sx)."""
     sy, sx, dy, dx = data_shape
 
     p_pixel_size = scan_step
@@ -76,6 +97,7 @@ def calculate_pPrime_calibration(scan_step, data_shape):
 
 
 def ApeFunc(yc, xc, dy, dx, aperture_radius, reciprocalSpace_pixel_size, Voltage, defocus):
+    """Probe aperture function on the detector: top-hat of radius aperture_radius centred at (yc, xc) times exp(-i*chi_defocus)."""
     mask = annular_mask(dy, dx, 0, aperture_radius, yc, xc)
     Chi, *_ = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus, yc, xc)
 
@@ -84,6 +106,10 @@ def ApeFunc(yc, xc, dy, dx, aperture_radius, reciprocalSpace_pixel_size, Voltage
 
 
 def _scan_shifts(sy, sx, center_sy, center_sx, pPrime_pixel_size_dy, pPrime_pixel_size_dx, reciprocalSpace_pixel_size, theta_r, scan_flip):
+    """Detector shifts (ry, rx), in detector pixels, of every spatial frequency p' of the scan.
+
+    Uses the scan rotation (theta_r, rad) and flip convention of the analytic engines. Returns two (sy, sx) arrays.
+    """
     # detector shifts (ry, rx), in detector pixels, of every p' = (sj, si); shape (sy, sx).
     # Same rotation / flip convention as the original per-pixel loops, computed once for all p'.
     py = (np.arange(sy) - center_sy)*pPrime_pixel_size_dy/reciprocalSpace_pixel_size
@@ -99,6 +125,7 @@ def _scan_shifts(sy, sx, center_sy, center_sx, pPrime_pixel_size_dy, pPrime_pixe
 
 
 def _progress_line(name, done, total, start_time):
+    """Text of the progress bar (percentage, speed, elapsed and remaining time); done/total are equal-cost work units."""
     # done / total are counted in work units of equal cost, so the bar advances uniformly
     elapsed = time.time()-start_time
     speed = done/max(elapsed, 1e-9)
@@ -119,17 +146,24 @@ def _progress_line(name, done, total, start_time):
 
 
 def _row_chunk(n_row, elements_per_row, budget=2e7, min_updates=50):
+    """Number of p' rows handled at once: limited by a memory budget and small enough for a smooth progress bar."""
     # number of p' rows handled at once: limited by memory and small enough for a smooth progress bar
     return max(1, min(int(budget // elements_per_row), int(np.ceil(n_row/min_updates))))
 
 
 
 def _make_aperture_stack(dy, dx, center_dy, center_dx, aperture_radius, reciprocalSpace_pixel_size, Voltage, defocus, test_centers):
+    """Factory of a function f(yc, xc) -> (n, dy, dx) complex64 stack of shifted aperture functions ApeFunc(yc[i], xc[i]).
+
+    A fast closed form (top-hat * exp(-i*coeff*r^2), evaluated only inside the aperture) is used if it agrees with
+    ApeFunc on test_centers; otherwise ApeFunc itself is evaluated for every centre.
+    """
     # Returns f(yc, xc) -> (n, dy, dx) complex64 stack of ApeFunc(yc[i], xc[i]).
     # Fast path: top-hat * exp(-i*coeff*r^2) (coeff calibrated from Chi_defocus), evaluated only inside the aperture.
     # It is compared with ApeFunc on test_centers (centre, random and the most distant shifts of this scan) and
     # ApeFunc itself is used if they do not agree.
     def slow(yc, xc):
+        """Reference stack: ApeFunc evaluated for every centre."""
         return np.stack([ApeFunc(y, x, dy, dx, aperture_radius, reciprocalSpace_pixel_size, Voltage, defocus) for y, x in zip(yc, xc)]).astype(np.complex64)
 
     try:
@@ -144,6 +178,7 @@ def _make_aperture_stack(dy, dx, center_dy, center_dx, aperture_radius, reciproc
     R2 = float(aperture_radius)**2
 
     def fast(yc, xc):
+        """Fast stack: top-hat * exp(-i*coeff*r^2) evaluated only inside the aperture."""
         r2 = (Y - np.asarray(yc, dtype=np.float64)[:, None, None])**2 + (X - np.asarray(xc, dtype=np.float64)[:, None, None])**2
         inside = r2 < R2
         out = np.zeros(r2.shape, dtype=np.complex64)
@@ -162,6 +197,14 @@ def _make_aperture_stack(dy, dx, center_dy, center_dx, aperture_radius, reciproc
 
 
 def _WDD_finalize(obj_WDD_f, center_sy, center_sx, legacy_output):
+    """Final WDD step: object spectrum and object function from the deconvolved Wigner distribution at one frequency.
+
+    obj_WDD_f: (sy, sx) value of the deconvolved distribution at the single frequency used, for one defocus.
+    The spectrum is normalized by sqrt(D00) and mirrored (rho -> -rho).
+    legacy_output=True reproduces the original final step exactly (one-pixel shift for even scan sizes);
+    legacy_output=False uses sqrt(|D00|) and mirrors around Q = 0, so obj_fft and objFunc are consistent and unshifted.
+    Returns obj_fft and objFunc, both (sy, sx).
+    """
     # obj_WDD_f: (sy, sx) r-FFT value of obj_WDD at the single used frequency, for one defocus.
     # legacy_output = True : the last step (D00, flip) is exactly the original one, so the result equals the original code.
     # legacy_output = False: D00 = sqrt(|.|) and the flip is done around Q = 0 (np.roll for even sizes); obj_fft is then
@@ -206,8 +249,19 @@ def WDD_engine(data_4D,
                Voltage, 
                defocus,
                epsilon_WDD = 0.1,
-               legacy_output = True,
+               legacy_output = False,
                ):
+    """Wigner distribution deconvolution (WDD) ptychography of a 4D-STEM dataset.
+
+    The data are Fourier transformed along the scan, divided by the Wigner distribution of the probe (Wiener-like
+    regularization epsilon_WDD) and the object spectrum is taken at a single detector frequency (_WDD_finalize).
+    Negative counts of data_4D are set to 0 in place.
+    pPrime_pixel_size_dy/dx: from calculate_pPrime_calibration; center_dy/dx, aperture_radius: BF disk (pixels);
+    scan_rotation_angle (degrees), scan_flip; reciprocalSpace_pixel_size (1/Å/pixel); Voltage (kV).
+    defocus: Å, a scalar gives one reconstruction, a list/array a defocus series (the data-dependent FFTs are done once).
+    legacy_output: see _WDD_finalize (default False: no one-pixel shift).
+    Returns obj_fft, objFunc: (sy, sx) for a scalar defocus, (n_defocus, sy, sx) for a series.
+    """
     # defocus: scalar -> obj_fft, objFunc of shape (sy, sx), the result equals the single-defocus code.
     #          list / array -> defocus section series, obj_fft, objFunc of shape (n_defocus, sy, sx).
     # In the series case the data-dependent steps (FFT along p, ifft of the detector rows) are done only once,
@@ -275,13 +329,13 @@ def WDD_engine(data_4D,
         s1 = min(sy, s0+rows)
         c = s1 - s0
 
-        D_rows = sfft.ifft2(sfft.ifftshift(data_4D_fft01[s0:s1], axes=(2, 3)), axes=(2, 3), workers=-1)       # shared by all defocus
+        D_rows = _np_ifft2_ishift(data_4D_fft01[s0:s1], (2, 3))       # shared by all defocus
 
         for fi in range(n_defocus):
             A = aperture_stack_list[fi]((center_dy - ry[s0:s1]).ravel(), (center_dx - rx[s0:s1]).ravel()).reshape(c, sx, dy, dx)
             np.conj(A, out=A)
             A *= ApeFunc0_list[fi]
-            K = sfft.ifft2(sfft.ifftshift(A, axes=(2, 3)), axes=(2, 3), workers=-1)
+            K = _np_ifft2_ishift(A, (2, 3))
             del A
 
             denominator = K.real**2
@@ -325,6 +379,14 @@ def SSB_engine(data_4D,
                aperture_radius, 
                reciprocalSpace_pixel_size, 
                ):
+    """Single side-band (SSB) ptychography of a 4D-STEM dataset (in focus, weak phase object).
+
+    For every spatial frequency p' of the scan the FFT of the data is integrated over the two side-band (double-overlap)
+    regions of the shifted BF disks, with the sign of each side band, giving the object spectrum. Only the BF disk
+    region of the detector is used. Negative counts of data_4D are set to 0 in place.
+    Parameters as in WDD_engine (no defocus).
+    Returns obj_fft and objFunc (sy, sx); the phase information is in the real part of objFunc.
+    """
     print_and_log('')
     print_and_log('###################### SSB Parameters #####################')
 
@@ -372,9 +434,11 @@ def SSB_engine(data_4D,
     R2 = R**2
 
     def inside_fast(yc, xc):                                # yc, xc: (c, sx) -> (c, sx, h, w) bool
+        """Boolean masks of the BF disk shifted to the centres (yc, xc), closed form on the cropped detector."""
         return ((Y - yc[:, :, None, None])**2 + (X - xc[:, :, None, None])**2) < R2
 
     def inside_slow(yc, xc):
+        """Boolean masks of the BF disk shifted to the centres (yc, xc), from r_map (reference implementation)."""
         return np.stack([np.stack([r_map(dy, dx, y, x)[y0:y1, x0:x1] < aperture_radius for y, x in zip(yrow, xrow)]) for yrow, xrow in zip(yc, xc)])
 
     Q2 = ry**2 + rx**2
@@ -432,6 +496,17 @@ def LINV3D_engine(data_4D,
                   rcond = 1e-6,
                   qz_margin = 0,
                   ):
+    """3D-structure linear inversion (3D LINV) STEM, after Ooe et al., arXiv:2610.15303.
+
+    Thick weak phase object model: for every scan frequency Q_p the measured G(k, Q_p) is a linear combination of the
+    slice potentials, G = sum_l beta_hat(k, Q_p, q_z,l) * Phi_hat_l(Q_p), which is solved by truncated least squares for
+    the q_z inside the information limit.
+    defocus: Å, z of the first (top) slice; thickness: Å, depth range to reconstruct; n_slice: None = Nyquist sampling.
+    ctf_mode: 'thin' (delta planes) or 'thick' (CTF averaged over each slab); noise_normalization: divide the columns of
+    the CTF matrix by the noise transfer before the solution; rcond: relative singular value cutoff;
+    qz_margin: extra q_z steps kept beyond the information limit. Other parameters as in WDD_engine.
+    Returns Phi_hat (slice spectra), objFunc (n_slice, sy, sx) and z_list (Å).
+    """
     # 3D-structure linear inversion (3D LINV) STEM, Ooe et al., arXiv:2610.15303
     # Thick weak phase object model, G(k, Q_p) = sum_l beta_hat(k, Q_p, q_z,l) * Phi_hat_l(Q_p), solved separately
     # for every Q_p for the q_z within the information limit.
@@ -624,6 +699,6 @@ def LINV3D_engine(data_4D,
 
     # Phi_j(Q_p) = sum_l Phi_hat_l(Q_p) exp(2 pi i q_l z_j), then 2D inverse FFT over Q_p -> phase of every slice (rad)
     Phi_Q = np.einsum('jl,lyx->jyx', E, Phi_hat)
-    objFunc = N*sfft.ifft2(sfft.ifftshift(Phi_Q, axes=(1, 2)), axes=(1, 2), workers=-1)
+    objFunc = N*_np_ifft2_ishift(Phi_Q, (1, 2))
 
     return Phi_hat, objFunc, z_list
