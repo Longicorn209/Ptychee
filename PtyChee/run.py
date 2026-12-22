@@ -135,12 +135,14 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
         iter_max,                                # maximum iteration number
         s_O,                                     # step size for updating Object Function
         s_P,                                     # step size for updating Probe Function
-        n_block = None,                          # block number：The CBEDs are divided into n_block blocks for batch computing, must be divisible by the number of scanning positions
+        n_block = None,                          # block number: The CBEDs are divided into n_block blocks for batch computing, must be divisible by the number of scanning positions
         position_clustering = False,             # cluster spatially adjacent scan positions; otherwise, positions are randomly assigned 
         plot_cluster = False,                    # plot position clustering
         BF_threshold = 0.5,                      # for calclulating aperture radius
         forced_aperture_radius = None,           # pixels, force the aperture radius to the given value, set to None if not needed
         noise_model='amplitude',                 # 'amplitude', 'poisson', 'gaussian' or 'anscombe'
+        poisson_clip = 'adaptive',               # cap of the Poisson update: 'adaptive' = per detector ring from its mean counts, number C = fixed cap, True = sqrt(I_m/I_c) (biased low at low dose), False = none; if err is NaN use smaller steps
+        poisson_start_iteration = 0,             # 'poisson': amplitude updates before this iteration, then the probe is scaled to the counts and Poisson starts, 0 = off
         detector_mask=None,                      # 2D NumPy mask matching the CBED size; 1 = included, 0 = excluded from the calculation      
         e_f = 1e-9,                              # epsilon for reciprocal space updating
         e_g = 1e-1,                              # epsilin for real space updating
@@ -165,12 +167,18 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
         s_position_correction = 0,               # step of position correction
         pc_start_iteration = None,               # position correction start from this iteration
         pc_interval = 5,                         # after pc_start_iteration the scan positions are updated once every pc_interval iterations
-        subpixel_position = True,                # shift the probe by the sub-pixel part of the scan position; always on when s_position_correction > 0
+        subpixel_position = True,                # shift the probe by the sub-pixel part of the scan position; keep True for position correction
 
         n_opr_mode = 0,                          # number of orthogonal probe relaxation (OPR) modes of the dominant probe state, 0 = off
         s_opr = 0.5,                             # step of OPR update
         opr_start_iteration = None,              # OPR start from this iteration
         opr_smooth_sigma = 0,                    # scan pixels, Gaussian smoothing of the OPR weights over the scan, 0 = off
+
+        s_cbed_blur = 0,                         # step of the effective CBED blur kernel fit, 0 = off
+        cbed_blur_model = 'gaussian',            # fitted blur kernel: 'gaussian', 'lorentzian' or 'voigt' (Gaussian convolved with Lorentzian)
+        cbed_blur_sigma = 0,                     # detector pixels, Gaussian std. of the blur kernel (start value if fitted, else fixed)
+        cbed_blur_gamma = 0,                     # detector pixels, Lorentzian width of the blur kernel (start value if fitted, else fixed)
+        cbed_blur_start_iteration = None,        # blur kernel fit start from this iteration
 
         Obj_pad = 10,                            # pad zero to the object function in x and y dimensions
         POA = False,                             # phase object approximation constraint 
@@ -237,6 +245,8 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
                 position_clustering = position_clustering,
                 plot_cluster = plot_cluster,
                 noise_model = noise_model,
+                poisson_clip = poisson_clip,
+                poisson_start_iteration = poisson_start_iteration,
                 detector_mask = detector_mask,
                 e_f = e_f,
                 e_g = e_g,
@@ -261,6 +271,11 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
                 s_opr = s_opr,
                 opr_start_iteration = opr_start_iteration,
                 opr_smooth_sigma = opr_smooth_sigma,
+                s_cbed_blur = s_cbed_blur,
+                cbed_blur_model = cbed_blur_model,
+                cbed_blur_sigma = cbed_blur_sigma,
+                cbed_blur_gamma = cbed_blur_gamma,
+                cbed_blur_start_iteration = cbed_blur_start_iteration,
                 POA = POA,
                 l2_fft_lambdaTikhonov = l2_fft_lambdaTikhonov,
                 l1_fft_softThreshold = l1_fft_softThreshold,
@@ -272,7 +287,7 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
                 object_phase_update = object_phase_update,
                 fft_constraint_domain = fft_constraint_domain,
     )
-    LSQML_Obj, LSQML_Prb, Prb_EW, LSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset_pc, cbed_comparison, app_parameters, opr_parameters, LSQML_Obj_phase = LSQML_results
+    LSQML_Obj, LSQML_Prb, Prb_EW, LSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset_pc, cbed_comparison, app_parameters, opr_parameters, LSQML_Obj_phase, blur_parameters = LSQML_results
 
     print_and_log('')
     print_and_log(f'################### Saving and Ploting ###################')
@@ -318,6 +333,7 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
                                                   subpixel_position = subpixel_position,
                                                   app_parameters = app_parameters,
                                                   opr_parameters = opr_parameters if n_opr_mode else None,
+                                                  blur_parameters = blur_parameters,
                                                   device = device)
         cbed_measured = np.maximum(data_4D[iy, ix], 0) * (1 if detector_mask is None else detector_mask)
         CBED_picker_report(data_4D.sum(axis=(2, 3)), iy, ix, cbed_measured, cbed_calculated * (1 if detector_mask is None else detector_mask))
@@ -336,12 +352,14 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
         iter_max,                                # maximum iteration number
         s_O,                                     # step size for updating Object Function
         s_P,                                     # step size for updating Probe Function
-        n_block = None,                          # block number：The CBEDs are divided into n_block blocks for batch computing, must be divisible by the number of scanning positions
+        n_block = None,                          # block number: The CBEDs are divided into n_block blocks for batch computing, must be divisible by the number of scanning positions
         position_clustering = False,             # cluster spatially adjacent scan positions; otherwise, positions are randomly assigned 
         plot_cluster = False,                    # plot position clustering
         BF_threshold = 0.5,                      # for calclulating aperture radius
         forced_aperture_radius = None,           # pixels, force the aperture radius to the given value, set to None if not needed
         noise_model='amplitude',                 # 'amplitude', 'poisson', 'gaussian' or 'anscombe'
+        poisson_clip = 'adaptive',               # cap of the Poisson update: 'adaptive' = per detector ring from its mean counts, number C = fixed cap, True = sqrt(I_m/I_c) (biased low at low dose), False = none; if err is NaN use smaller steps
+        poisson_start_iteration = 0,             # 'poisson': amplitude updates before this iteration, then the probe is scaled to the counts and Poisson starts, 0 = off
         detector_mask=None,                      # 2D NumPy mask matching the CBED size; 1 = included, 0 = excluded from the calculation
         e_f = 1e-9,                              # epsilon for reciprocal space updating
         alpha_O = 0,                             # Alpha for rPIE Object; default is 0, which corresponds to ePIE
@@ -366,12 +384,18 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
         s_position_correction = 0,               # step of position correction
         pc_start_iteration = None,               # position correction start from this iteration
         pc_interval = 5,                         # after pc_start_iteration the scan positions are updated once every pc_interval iterations
-        subpixel_position = True,                # shift the probe by the sub-pixel part of the scan position; always on when s_position_correction > 0
+        subpixel_position = True,                # shift the probe by the sub-pixel part of the scan position; keep True for position correction
 
         n_opr_mode = 0,                          # number of orthogonal probe relaxation (OPR) modes of the dominant probe state, 0 = off
         s_opr = 0.5,                             # step of OPR update
         opr_start_iteration = None,              # OPR start from this iteration
         opr_smooth_sigma = 0,                    # scan pixels, Gaussian smoothing of the OPR weights over the scan, 0 = off
+
+        s_cbed_blur = 0,                         # step of the effective CBED blur kernel fit, 0 = off
+        cbed_blur_model = 'gaussian',            # fitted blur kernel: 'gaussian', 'lorentzian' or 'voigt' (Gaussian convolved with Lorentzian)
+        cbed_blur_sigma = 0,                     # detector pixels, Gaussian std. of the blur kernel (start value if fitted, else fixed)
+        cbed_blur_gamma = 0,                     # detector pixels, Lorentzian width of the blur kernel (start value if fitted, else fixed)
+        cbed_blur_start_iteration = None,        # blur kernel fit start from this iteration
 
         Obj_pad = 10,                            # pad zero to the object function in x and y dimensions
         POA = False,                             # phase object approximation constraint 
@@ -436,6 +460,8 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
                 position_clustering = position_clustering, 
                 plot_cluster = plot_cluster,
                 noise_model = noise_model,
+                poisson_clip = poisson_clip,
+                poisson_start_iteration = poisson_start_iteration,
                 detector_mask = detector_mask,
                 e_f = e_f,
                 alpha_O=alpha_O,
@@ -460,6 +486,11 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
                 s_opr = s_opr,
                 opr_start_iteration = opr_start_iteration,
                 opr_smooth_sigma = opr_smooth_sigma,
+                s_cbed_blur = s_cbed_blur,
+                cbed_blur_model = cbed_blur_model,
+                cbed_blur_sigma = cbed_blur_sigma,
+                cbed_blur_gamma = cbed_blur_gamma,
+                cbed_blur_start_iteration = cbed_blur_start_iteration,
                 POA = POA,
                 l2_fft_lambdaTikhonov = l2_fft_lambdaTikhonov,
                 l1_fft_softThreshold = l1_fft_softThreshold,
@@ -471,7 +502,7 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
                 object_phase_update = object_phase_update,
                 fft_constraint_domain = fft_constraint_domain,
     )
-    ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset_pc, cbed_comparison, app_parameters, opr_parameters, ePIE_Obj_phase = ePIE_results
+    ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset_pc, cbed_comparison, app_parameters, opr_parameters, ePIE_Obj_phase, blur_parameters = ePIE_results
 
     print(Prb_EW.shape)
 
@@ -517,6 +548,7 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
                                                   subpixel_position = subpixel_position,
                                                   app_parameters = app_parameters,
                                                   opr_parameters = opr_parameters if n_opr_mode else None,
+                                                  blur_parameters = blur_parameters,
                                                   device = device)
         cbed_measured = np.maximum(data_4D[iy, ix], 0) * (1 if detector_mask is None else detector_mask)
         CBED_picker_report(data_4D.sum(axis=(2, 3)), iy, ix, cbed_measured, cbed_calculated * (1 if detector_mask is None else detector_mask))

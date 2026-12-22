@@ -80,26 +80,23 @@ def initialize_iterPtycho_patch_position(data_shape, scan_rotation_angle, scan_f
 def initialize_iterPtycho_probe(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, show_probe0=False, show_results=None):
     """Initial probe from the PACBED: aperture times defocus phase.
 
-    The aperture is the BF disk of paCBED (threshold 0.5), centred on the disk centroid, with the defocus phase chi
-    (defocus in Å) about the same centre, scaled to the mean amplitude of the PACBED, and transformed to real space.
+    The aperture is a disk with the area of the BF disk of paCBED (threshold 0.5), centred on the detector grid
+    ((dy-1)/2, (dx-1)/2), times the defocus phase chi (defocus in Å, centred at dy/2, dx/2), scaled to the mean
+    amplitude of the PACBED, and transformed to real space.
     Returns probe0 (dy, dx) and k_theta (dy, dx), the scattering angles of the propagator grid (centred at dy/2, dx/2).
     """
 
     dy, dx = paCBED.shape
 
-    _, k_theta = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus)     # k grid of the propagator (centred at dy/2, dx/2)
+    chi, k_theta = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus)
 
     Ronchi_norm = (paCBED - np.amin(paCBED)) / np.ptp(paCBED)
     BFdisk = np.ones(Ronchi_norm.shape) * (Ronchi_norm > 0.5)
     # ApeFunc = BFdisk * np.exp(-1j*chi) * np.mean(np.sqrt(paCBED))
 
-    # the aperture and its defocus phase are centred on the measured BF disk (as PACBED_identify finds it)
     radius = np.sqrt(np.sum(BFdisk) / np.pi)
     qy, qx = np.ogrid[:dy, :dx]
-    center_y = np.sum(BFdisk * qy) / np.sum(BFdisk)
-    center_x = np.sum(BFdisk * qx) / np.sum(BFdisk)
-    chi, _ = Chi_defocus(dy, dx, reciprocalSpace_pixel_size, Voltage, defocus, yc=center_y, xc=center_x)
-    Aperture = ((qy - center_y)**2 + (qx - center_x)**2 <= radius**2).astype(np.float32)
+    Aperture = ((qy - (dy - 1) / 2)**2 + (qx - (dx - 1) / 2)**2 <= radius**2).astype(np.float32)
     ApeFunc = Aperture * np.exp(-1j * chi) / np.mean(Aperture) * np.mean(np.sqrt(paCBED))
 
     # ApeFunc = Aperture * np.exp(-1j * chi) / np.sum(Aperture) * np.sqrt(np.sum(paCBED))
@@ -852,7 +849,7 @@ def gaussian_smooth_maps(maps, sigma):
     return m[0]
 
 
-def amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, i_dphase, D_init, e_A=1e-6):
+def amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, i_dphase, D_init, e_A=1e-6, blur_otf=None):
     """Forward-mode (tangent) Jacobians dA/dp of the calculated amplitude, for several parameters p_j at once.
 
     Multislice model: Prb_{n+1} = F^-1[ P * F[Prb_n * O_n] ],  Psi = F[Prb_{N-1} * O_{N-1}],  A = sqrt(sum_states |Psi|^2).
@@ -864,6 +861,8 @@ def amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, cal
     object_patches: (n_slice,M,1,B,dy,dx) object patches, object_patches[n] broadcasts against Prb_ms[n].
     i_dphase[j]: i*d(phase of P)/dp_j (B,dy,dx) for propagator parameters (tilt, thickness), None otherwise.
     D_init[j]  : D_0 = dPrb_0/dp_j (M,S,B,dy,dx) for probe-side parameters (scan position), None otherwise.
+    blur_otf   : OTF of the effective CBED blur (build_cbed_blur_otf), None = off; with blur A = sqrt(K * sum_states |Psi|^2)
+                 (calculated_amplitudes must be the blurred amplitude) and dA/dp_j = K * sum_states Re( conj(Psi) * dPsi ) / A.
     Returns residual r = (A_meas - A_calc) * mask and the list of J_j = dA/dp_j * mask, each (B,dy,dx).
     """
     with torch.no_grad():
@@ -893,7 +892,10 @@ def amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, cal
         J = []
         for j in range(n_par):
             dpsi_fft = fftshift(fft2(D[j] * patch_last, dim=(-2, -1)), dim=(-2, -1))
-            J.append(sum_states((psi_fft.conj() * dpsi_fft).real) / A_safe * mask)
+            dI = sum_states((psi_fft.conj() * dpsi_fft).real)
+            if blur_otf is not None:
+                dI = cbed_blur(dI, blur_otf)
+            J.append(dI / A_safe * mask)
         return residual, J
 
 
@@ -911,7 +913,7 @@ def solve_gn_2x2(g_a, g_b, H_aa, H_ab, H_bb, s, e_damp, step_max):
     return step_a.clamp(-step_max, step_max), step_b.clamp(-step_max, step_max)
 
 
-def accumulate_adaptive_propagator(tilt_g, tilt_H, tilt_c, thick_sum, theta_x_map, theta_y_map, thickness_param, pos_ids, Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, k_theta, wavelength, detector_mask, dy, dx, device, fit_tilt=True, fit_thickness=True, e_A=1e-6):
+def accumulate_adaptive_propagator(tilt_g, tilt_H, tilt_c, thick_sum, theta_x_map, theta_y_map, thickness_param, pos_ids, Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, k_theta, wavelength, detector_mask, dy, dx, device, fit_tilt=True, fit_thickness=True, e_A=1e-6, blur_otf=None):
     """Accumulate Gauss-Newton statistics of the tilt / thickness update (nothing is updated here).
 
     Per block it stores
@@ -945,7 +947,7 @@ def accumulate_adaptive_propagator(tilt_g, tilt_H, tilt_c, thick_sum, theta_x_ma
         if fit_thickness:
             i_dphase.append(-1j * torch.pi / wavelength * (k_square[None] - 2 * kx_theta[None] * tan_x - 2 * ky_theta[None] * tan_y))
 
-        residual, J = amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, i_dphase, [None] * len(i_dphase), e_A)
+        residual, J = amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, i_dphase, [None] * len(i_dphase), e_A, blur_otf)
 
         thick_sum[2] += (residual * residual).sum()
         if fit_tilt:
@@ -1240,7 +1242,7 @@ def collect_opr_parameters(opr_modes, opr_weights, opr_scale, proben, sy, sx, n_
     }
 
 
-def accumulate_position(pos_g, pos_H, pos_ids, Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, dy, dx, device, e_A=1e-6):
+def accumulate_position(pos_g, pos_H, pos_ids, Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, dy, dx, device, e_A=1e-6, blur_otf=None):
     """Accumulate Gauss-Newton statistics of the scan-position update (nothing is updated here).
 
     The tangent starts at the sub-pixel shifted probe, D_0 = dPrb_0/d(position) = F^-1[ -2*pi*i*q * F[Prb_0] ],
@@ -1255,7 +1257,7 @@ def accumulate_position(pos_g, pos_H, pos_ids, Prb_ms, object_patches, psi_fft, 
         probe_fft = fft2(Prb_ms[0], dim=(-2, -1))
         D_init = [ifft2(-2j * torch.pi * qy * probe_fft, dim=(-2, -1)), ifft2(-2j * torch.pi * qx * probe_fft, dim=(-2, -1))]
 
-        residual, J = amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, [None, None], D_init, e_A)
+        residual, J = amplitude_tangent_jacobians(Prb_ms, object_patches, psi_fft, amplitudes, calculated_amplitudes, propagators_block, detector_mask, [None, None], D_init, e_A, blur_otf)
 
         pos_g[pos_ids, 0] = (residual * J[0]).sum(dim=(-2, -1))
         pos_g[pos_ids, 1] = (residual * J[1]).sum(dim=(-2, -1))
@@ -1287,6 +1289,134 @@ def update_scan_positions_gn(posset_blocks, pos_g, pos_H, Oy, Ox, dy, dx, s_posi
         return torch.sqrt(step_y**2 + step_x**2).sum()
 
 
+def poisson_adaptive_cap(data_sqrt, detector_mask, chunk=4096):
+    """Cap of the Poisson update factor for every detector pixel, C(r) = <n^2> / <n>^2 (dy, dx), ring averages around the PACBED centre.
+
+    data_sqrt: (N_pos, dy, dx) square root of the data; detector_mask: (dy, dx), pixels with 0 are left out of the averages.
+    For Poisson counts of mean lambda <n^2>/<n>^2 = 1 + 1/lambda, about twice the lowest cap without bias,
+    (1/lambda - 1)/2; the ratio does not depend on the scale of the data. Rings without electrons get the largest cap
+    of the others.
+    """
+    m = (detector_mask > 0).to(data_sqrt.dtype)
+    m1 = sum(b.pow(2).sum(dim=0) for b in data_sqrt.split(chunk)) / data_sqrt.shape[0] * m
+    m2 = sum(b.pow(4).sum(dim=0) for b in data_sqrt.split(chunk)) / data_sqrt.shape[0] * m
+    dy, dx = m1.shape
+    y = torch.arange(dy, device=m1.device, dtype=m1.dtype)[:, None]
+    x = torch.arange(dx, device=m1.device, dtype=m1.dtype)[None, :]
+    cy, cx = (m1 * y).sum() / m1.sum(), (m1 * x).sum() / m1.sum()
+    ring = ((y - cy)**2 + (x - cx)**2).sqrt().round().long()
+    n_r = torch.bincount(ring.ravel(), weights=m.ravel()).clamp_min(1)
+    m1_r = torch.bincount(ring.ravel(), weights=m1.ravel()) / n_r
+    m2_r = torch.bincount(ring.ravel(), weights=m2.ravel()) / n_r
+    cap = torch.where(m1_r > 0, m2_r / m1_r.clamp_min(1e-30)**2, torch.zeros_like(m1_r))
+    cap = torch.where(m1_r > 0, cap, cap.max())
+    return cap[ring].to(data_sqrt.dtype)
+
+
+def build_cbed_blur_otf(dy, dx, sigma2, gamma, device):
+    """Transfer function (OTF) of the effective CBED blur kernel and its derivatives, in rfft2 layout (dy, dx//2+1).
+
+    The kernel is a Gaussian (std sigma) convolved with a 2D Lorentzian (Cauchy) K_L(r) = gamma / (2*pi*(r^2 + gamma^2)^(3/2)),
+    whose OTFs are closed forms:  OTF(q) = exp(-2*pi^2*sigma^2*q^2) * exp(-2*pi*gamma*|q|),  q in cycles per detector pixel.
+    The kernel is normalized (OTF(0) = 1, total intensity kept), symmetric, and the long Lorentzian tails are not truncated.
+    sigma2 = sigma^2 (pixels^2) and gamma (pixels) are 0-d tensors; sigma2 is used as parameter since dOTF/dsigma vanishes at sigma = 0.
+    Returns OTF, dOTF/dsigma2, dOTF/dgamma.
+    """
+    qy = torch.fft.fftfreq(dy, device=device)[:, None]
+    qx = torch.fft.rfftfreq(dx, device=device)[None, :]
+    q2 = qy**2 + qx**2
+    q = q2.sqrt()
+    otf = torch.exp(-2 * torch.pi**2 * sigma2 * q2 - 2 * torch.pi * gamma * q)
+    return otf, -2 * torch.pi**2 * q2 * otf, -2 * torch.pi * q * otf
+
+
+def cbed_blur(I, otf):
+    """Periodic convolution of detector images I (..., dy, dx) with the blur kernel of transfer function otf (build_cbed_blur_otf).
+
+    The kernel is symmetric, so the operation is its own adjoint (used for the back-propagated residual as well).
+    """
+    return torch.fft.irfft2(torch.fft.rfft2(I, dim=(-2, -1)) * otf, s=I.shape[-2:], dim=(-2, -1))
+
+
+def blurred_amplitude(I_c, otf, e_I=1e-6):
+    """Blurred model amplitude A = sqrt(max(K * I_c, floor)) and the mask of the pixels above the floor.
+
+    floor = e_I * max(K * I_c) per pattern, the float32 round-off level of the FFT convolution. Below it K * I_c is
+    round-off (possibly negative), A_meas / A would be unbounded and the blurred residual would carry it into the bright
+    pixels, so these pixels have zero derivative (mask False) and are left out of the back-propagated residual.
+    """
+    I_b = cbed_blur(I_c, otf)
+    floor = e_I * I_b.amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)
+    return torch.maximum(I_b, floor).sqrt(), I_b > floor
+
+
+def accumulate_cbed_blur(blur_sum, I_c, R, v, d_otfs, mask):
+    """Accumulate Gauss-Newton (Fisher scoring) statistics of the blur kernel parameters for the noise model in use (nothing is updated here).
+
+    mu = K * I_c is the blurred model intensity (I_c = sum_states |Psi|^2, unblurred), dmu/dp_j = dK/dp_j * I_c, p = (sigma^2, gamma).
+    R: update factor of the noise model (chi_fft_R of the engine, before the blur adjoint), proportional to -dL/dmu;
+    v: variance scale of the model, mask: detector mask times the pixels above the blur floor. With
+        amplitude  R = sqrt(n/mu) - 1,                       v = mu
+        anscombe   R = sqrt(n+3/8)/sqrt(mu+3/8) - 1,         v = mu + 3/8
+        poisson    R = 0.5*(n/mu - 1) (not clipped: the clip of the engine biases the kernel low at low dose), v = mu
+        gaussian   R = (n - mu)/(2*I_ref),                   v = I_ref
+    the gradient and the Gauss-Newton (Fisher) matrix of every model are  g_j = sum R dmu_j,  H_jk = sum dmu_j dmu_k / (2 v)
+    (for the amplitude model this is the least-squares fit of sqrt(mu) to sqrt(n), for poisson the Fisher scoring of the likelihood).
+    blur_sum += [g_s, g_g, H_ss, H_sg, H_gg] (5,), summed over all blocks of the iteration.
+    """
+    with torch.no_grad():
+        dmu = [cbed_blur(I_c, d_otf) * mask for d_otf in d_otfs]
+        w = 1 / (2 * v.clamp_min(1e-30))
+        blur_sum[0] += (R * dmu[0]).sum()
+        blur_sum[1] += (R * dmu[1]).sum()
+        blur_sum[2] += (dmu[0] * dmu[0] * w).sum()
+        blur_sum[3] += (dmu[0] * dmu[1] * w).sum()
+        blur_sum[4] += (dmu[1] * dmu[1] * w).sum()
+
+
+def update_cbed_blur_gn(blur_par, blur_sum, fit_sigma, fit_gamma, s_cbed_blur, par_max, e_damp=0.1, step_max=0.5):
+    """Levenberg-Marquardt update of the blur parameters blur_par = [sigma^2, gamma] (in place), once per iteration.
+
+    step = s_cbed_blur * (H + e_damp*diag(H))^-1 g over the fitted parameters (the others are kept),
+    |step| <= step_max (pixels^2 for sigma^2, pixels for gamma), parameters kept in [0, par_max]. A parameter at a bound whose
+    step points outwards is kept as well and the other one is solved alone (the joint step would pull it off its optimum).
+    """
+    with torch.no_grad():
+        free = torch.tensor([float(fit_sigma), float(fit_gamma)], dtype=blur_par.dtype, device=blur_par.device)
+        for _ in range(2):
+            g = blur_sum[:2] * free
+            a = blur_sum[2] * (1 + e_damp) * free[0] + (1 - free[0])
+            d = blur_sum[4] * (1 + e_damp) * free[1] + (1 - free[1])
+            b = blur_sum[3] * free[0] * free[1]
+            det = (a * d - b * b).clamp_min(1e-30)
+            step = s_cbed_blur * torch.stack([(d * g[0] - b * g[1]) / det, (a * g[1] - b * g[0]) / det])
+            free = free * ~(((blur_par <= 0) & (step < 0)) | ((blur_par >= par_max) & (step > 0)))
+        blur_par += step.clamp(-step_max, step_max)
+        blur_par.clamp_(min=torch.zeros_like(par_max), max=par_max)
+
+
+def collect_cbed_blur_parameters(blur_par, blur_history, cbed_blur_model, s_cbed_blur, cbed_blur_start_iteration):
+    """Final blur kernel parameters as a dict (None if the blur is off), and their log.
+
+    'sigma' (Gaussian std.) and 'gamma' (Lorentzian width) in detector pixels, 'history' (iter_max, 2) of [sigma, gamma].
+    FWHM of the parts: Gaussian 2*sqrt(2*ln2)*sigma, 2D Lorentzian 2*sqrt(2^(2/3)-1)*gamma.
+    """
+    if blur_par is None:
+        return None
+    sigma = float(blur_par[0].clamp_min(0).sqrt())
+    gamma = float(blur_par[1])
+    print_and_log(f'Fitted CBED Blur Kernel ({cbed_blur_model}): Gaussian sigma = {sigma:.4f} pixels (FWHM {2.3548 * sigma:.4f}), '
+                  f'Lorentzian gamma = {gamma:.4f} pixels (FWHM {1.5328 * gamma:.4f})')
+    return {
+        'sigma': sigma,
+        'gamma': gamma,
+        'history': blur_history.cpu().numpy(),
+        'cbed_blur_model': cbed_blur_model,
+        's_cbed_blur': s_cbed_blur,
+        'cbed_blur_start_iteration': cbed_blur_start_iteration,
+    }
+
+
 @torch.no_grad()
 def LSQML_engine(iter_max, s_O, s_P,
                 data_4D, Voltage, alpha, aperture_radius, 
@@ -1296,6 +1426,8 @@ def LSQML_engine(iter_max, s_O, s_P,
                 position_clustering=False, 
                 plot_cluster = False,
                 noise_model='amplitude',
+                poisson_clip='adaptive',
+                poisson_start_iteration=0,   # noise_model 'poisson': amplitude updates before this iteration, 0 = off
                 detector_mask=None,
                 e_f=1e-9, 
                 e_g=1e-1, 
@@ -1320,6 +1452,11 @@ def LSQML_engine(iter_max, s_O, s_P,
                 s_opr=0.5,                   # step of the OPR update
                 opr_start_iteration=None,
                 opr_smooth_sigma=0,          # scan pixels, Gaussian smoothing of the OPR weights over the scan, 0 = off
+                s_cbed_blur=0,               # step of the effective CBED blur kernel update, 0 = off
+                cbed_blur_model='gaussian',  # fitted kernel: 'gaussian', 'lorentzian' or 'voigt' (Gaussian convolved with Lorentzian)
+                cbed_blur_sigma=0,           # detector pixels, Gaussian std. of the blur kernel (start value if fitted, else fixed), 0 = none
+                cbed_blur_gamma=0,           # detector pixels, Lorentzian width of the blur kernel (start value if fitted, else fixed), 0 = none
+                cbed_blur_start_iteration=None,
                 POA=False,
                 l2_fft_lambdaTikhonov=0, 
                 l1_fft_softThreshold=0, 
@@ -1343,16 +1480,28 @@ def LSQML_engine(iter_max, s_O, s_P,
     (e_f, e_g, e_LSQ), probe constraints (orthogonalization, sorting, aberration fit, support mask), mixed-state object
     (occupancy, start iteration, initial noise, coupling), adaptive propagator (tilt / thickness steps), position
     correction, orthogonal probe relaxation (n_opr_mode, s_opr), object constraints (POA, L2/L1/L0 Fourier, kz
-    regularization, z blur, positive phase) and FFT_phase_offset (applied once to the final object). Parameters ending in _start_iteration default
-    to 0.25*iter_max. The comments in the signature describe every option.
+    regularization, z blur, positive phase) and FFT_phase_offset (applied once to the final object). Parameters ending
+    in _start_iteration default to 0.25*iter_max. The comments in the signature describe every option.
+    poisson_clip limits the Poisson update factor 0.5*(I_m/I_c - 1): 'adaptive' caps every detector ring at a value from
+    its mean counts (poisson_adaptive_cap); a number C caps it at C, unbiased for counts >~ 1/(2C) per pixel; True clips
+    at sqrt(I_m/I_c), stable but biased low at counts << 1 per pixel; False = pure Poisson, least stable.
+    poisson_start_iteration > 0 (noise_model 'poisson'): amplitude updates before this iteration, then the probe is scaled
+    once to the total counts of the data and the Poisson updates start; the blur kernel is not fitted earlier. The error
+    is the Poisson deviance in both stages.
     object_phase_update: the object update acts on the amplitude and the phase of O = A exp(i phi) (object_phase_step), the
     phase is accumulated without wrapping; the complex constraints are followed by sync_object_phase, the positive phase
     and POA constraints act on the unwrapped phase. fft_constraint_domain = 'log' applies the L2/L1/L0 Fourier
     constraints to log O = ln A + i*phi (unwrapped phi, log_object) instead of O (zero frequency kept); for a weak object
     log O ~ O - 1, so this is the complex-domain constraint extended to strong (> pi) phases.
+    Effective CBED blur (all lateral blur from the source over the sample to the detector, as far as a convolution in the
+    diffraction plane describes it): the model intensity is K * sum_states |Psi|^2 with K a Gaussian (cbed_blur_sigma)
+    convolved with a 2D Lorentzian (cbed_blur_gamma), build_cbed_blur_otf; the residual is back-propagated through K
+    (exact gradient for every noise model) and the position / propagator Jacobians include K. s_cbed_blur > 0 fits the parameters selected by
+    cbed_blur_model by Gauss-Newton / Fisher scoring with the residual of the noise model in use (accumulate_cbed_blur,
+    update_cbed_blur_gn).
     Returns object, probe, probe exit waves, error history, object and probe LSQ step histories, mean position shift
-    history, corrected posset, CBED comparison, adaptive propagator parameters, OPR parameters and the unwrapped object
-    phase (same shape as the object, None if object_phase_update is off).
+    history, corrected posset, CBED comparison, adaptive propagator parameters, OPR parameters, the unwrapped object
+    phase (same shape as the object, None if object_phase_update is off) and the blur kernel parameters (None if off).
     """
     if device is None:
         if torch.cuda.is_available():
@@ -1388,6 +1537,16 @@ def LSQML_engine(iter_max, s_O, s_P,
         raise ValueError("fft_constraint_domain must be 'complex' or 'log'")
     if fft_constraint_domain == 'log' and not object_phase_update:
         raise ValueError("fft_constraint_domain = 'log' needs object_phase_update = True (the wrapped phase has 2*pi jumps)")
+    if cbed_blur_model not in ('gaussian', 'lorentzian', 'voigt'):
+        raise ValueError("cbed_blur_model must be 'gaussian', 'lorentzian' or 'voigt'")
+    if not (isinstance(poisson_clip, bool) or poisson_clip == 'adaptive' or (isinstance(poisson_clip, (int, float)) and poisson_clip > 0)):
+        raise ValueError("poisson_clip must be True, False, 'adaptive' or a positive number (cap of the Poisson update factor)")
+    cbed_blur_on = s_cbed_blur > 0 or cbed_blur_sigma > 0 or cbed_blur_gamma > 0
+    if cbed_blur_start_iteration is None:
+        cbed_blur_start_iteration = 0.25 * iter_max
+    cbed_blur_start_iteration = int(np.ceil(cbed_blur_start_iteration))
+    poisson_start_iteration = int(np.ceil(poisson_start_iteration)) if noise_model == 'poisson' else 0
+    cbed_blur_start_iteration = max(cbed_blur_start_iteration, poisson_start_iteration)
 
     if pc_start_iteration is None:
         pc_start_iteration = 0.25 * iter_max
@@ -1418,6 +1577,10 @@ def LSQML_engine(iter_max, s_O, s_P,
     print_and_log(f'Step for Updating Object: {s_O}')
     print_and_log(f'Step for Updating Probe: {s_P}')
     print_and_log(f'Noise Model: {noise_model}')
+    if noise_model == 'poisson':
+        print_and_log(f'Poisson Update Clipped: {poisson_clip}')
+        if poisson_start_iteration > 0:
+            print_and_log(f'Start for Poisson Update: {poisson_start_iteration}th iteration (amplitude update before)')
     print_and_log(f'Epsilon for Recipro Optim: {e_f}')
     print_and_log(f'Epsilon for Real Optim: {e_g}')
     print_and_log(f'Epsilon for LSQ: {e_LSQ}')
@@ -1470,6 +1633,14 @@ def LSQML_engine(iter_max, s_O, s_P,
         print_and_log(f'    Step for OPR: {s_opr}')
         print_and_log(f'    Start for OPR: {opr_start_iteration}th iteration')
         print_and_log(f'    Smoothing Sigma of OPR Weights: {opr_smooth_sigma} scan pixels')
+    if cbed_blur_on:
+        print_and_log(f'')
+        print_and_log(f'Effective CBED Blur Activited:')
+        print_and_log(f'    Blur Kernel Model: {cbed_blur_model}')
+        print_and_log(f'    Initial Gaussian Sigma: {cbed_blur_sigma} pixels')
+        print_and_log(f'    Initial Lorentzian Gamma: {cbed_blur_gamma} pixels')
+        print_and_log(f'    Step for Blur Kernel Update: {s_cbed_blur}')
+        print_and_log(f'    Start for Blur Kernel Update: {cbed_blur_start_iteration}th iteration')
 
 
 
@@ -1478,6 +1649,9 @@ def LSQML_engine(iter_max, s_O, s_P,
 
     data_4D[data_4D < 0] = 0
     data_4D_sqrt_GPU = torch.from_numpy(np.reshape(np.sqrt(data_4D, dtype=np.float32), (N_pos, dy, dx))).to(device)
+    if noise_model == 'poisson' and poisson_clip == 'adaptive':
+        poisson_cap = poisson_adaptive_cap(data_4D_sqrt_GPU, torch.from_numpy(np.asarray(detector_mask)).to(device))
+        print_and_log(f'Adaptive Poisson Cap: {poisson_cap.min().item():.1f} (brightest ring) to {poisson_cap.max().item():.1f} (darkest ring)')
     proben_GPU = torch.from_numpy(proben0.astype(np.complex64)).to(device)
     object_GPU = torch.from_numpy(objectn.astype(np.complex64)).to(device)
     posset_GPU = torch.from_numpy(posset.astype(np.float32)).to(device)
@@ -1527,6 +1701,17 @@ def LSQML_engine(iter_max, s_O, s_P,
 
     detector_mask_GPU = torch.from_numpy(detector_mask).to(device=device, dtype=torch.float32)
 
+    # effective CBED blur: A = sqrt(K * sum_states |Psi|^2), K a Gaussian convolved with a Lorentzian, parameters [sigma^2, gamma]
+    blur_par = blur_otf = blur_d_otf = None
+    if cbed_blur_on:
+        fit_blur_sigma = cbed_blur_model in ('gaussian', 'voigt')
+        fit_blur_gamma = cbed_blur_model in ('lorentzian', 'voigt')
+        blur_par = torch.tensor([float(cbed_blur_sigma)**2, float(cbed_blur_gamma)], dtype=torch.float32, device=device)
+        blur_par_max = torch.tensor([(min(dy, dx) / 8)**2, min(dy, dx) / 8], dtype=torch.float32, device=device)
+        blur_sum = torch.zeros(5, dtype=torch.float32, device=device)
+        blur_history = torch.zeros((iter_max, 2), dtype=torch.float32, device=device)
+        blur_otf, *blur_d_otf = build_cbed_blur_otf(dy, dx, blur_par[0], blur_par[1], device)
+
     if probe_fit or probe_support_mask:
         basis, apeture_mask = build_pupil_phase_basis(dy, dx, alpha, aperture_radius, device)
 
@@ -1547,6 +1732,18 @@ def LSQML_engine(iter_max, s_O, s_P,
         fit_tilt = s_apc_theta > 0 and i >= apc_start_iteration
         fit_thickness = s_apc_thickness > 0 and i >= apc_start_iteration
         pc_active = s_position_correction > 0 and i >= pc_start_iteration and (i - pc_start_iteration) % pc_interval == 0
+        fit_blur = s_cbed_blur > 0 and i >= cbed_blur_start_iteration
+        if fit_blur:
+            blur_sum.zero_()
+
+        update_model = 'amplitude' if i < poisson_start_iteration else noise_model
+        if i == poisson_start_iteration - 1:
+            I_m_sum = I_c_sum = 0
+        if i == poisson_start_iteration and i > 0:      # the amplitude updates leave the total intensity too low at low dose
+            I_scale = (I_m_sum / I_c_sum).sqrt()
+            proben_GPU = proben_GPU * I_scale
+            if opr_weights_GPU is not None:
+                opr_weights_GPU = opr_weights_GPU * I_scale
 
         if adaptive_propagator:
             prop_tilt_g.zero_()
@@ -1632,7 +1829,11 @@ def LSQML_engine(iter_max, s_O, s_P,
                     Prb_ms.append(ifft2(psifft, dim=(-2, -1)))
 
             psi_fft = fftshift(fft2(psi, dim=(-2, -1)), dim=(-2, -1))
-            a_psi_fft = sum_states(psi_fft.abs().pow(2)).sqrt()
+            if cbed_blur_on:
+                I_psi = sum_states(psi_fft.abs().pow(2))
+                a_psi_fft, blur_valid = blurred_amplitude(I_psi, blur_otf)       # blurred model amplitude
+            else:
+                a_psi_fft = sum_states(psi_fft.abs().pow(2)).sqrt()
 
             if fit_tilt or fit_thickness:
                 accumulate_adaptive_propagator(
@@ -1640,29 +1841,34 @@ def LSQML_engine(iter_max, s_O, s_P,
                     theta_x_map, theta_y_map, thickness_param, poss_1D.long(),
                     Prb_ms, Illuminated_patches, psi_fft, amplitudes_patches,
                     a_psi_fft, propagators_block, k_theta_GPU, wavelength, detector_mask_GPU, dy, dx, device,
-                    fit_tilt=fit_tilt, fit_thickness=fit_thickness)
+                    fit_tilt=fit_tilt, fit_thickness=fit_thickness, blur_otf=blur_otf)
 
             if pc_active:
                 accumulate_position(
                     pos_g, pos_H, poss_1D.long(), Prb_ms, Illuminated_patches, psi_fft, amplitudes_patches,
-                    a_psi_fft, propagators_block, detector_mask_GPU, dy, dx, device)
+                    a_psi_fft, propagators_block, detector_mask_GPU, dy, dx, device, blur_otf=blur_otf)
 
 
-            if noise_model == 'amplitude':
+            if update_model == 'amplitude':
                 chi_fft_R = amplitudes_patches / (a_psi_fft + e_f) - 1
 
-            elif noise_model == 'anscombe':
+            elif update_model == 'anscombe':
                 I_m = amplitudes_patches.pow(2)
                 I_c = a_psi_fft.pow(2)
                 chi_fft_R = (I_m + 0.375).sqrt() / ((I_c + 0.375).sqrt() + e_f) - 1
 
-            elif noise_model == 'poisson':
+            elif update_model == 'poisson':
                 I_m = amplitudes_patches.pow(2)
                 I_c = a_psi_fft.pow(2)
                 chi_fft_R = 0.5 * (I_m / (I_c + e_f) - 1)
-                chi_fft_R = torch.minimum(chi_fft_R, amplitudes_patches / (a_psi_fft + e_f))
+                if poisson_clip is True:      # stable, but biased low where the counts per pixel are << 1 (see NOISE_MODEL_BIAS.md)
+                    chi_fft_R = torch.minimum(chi_fft_R, amplitudes_patches / (a_psi_fft + e_f))
+                elif poisson_clip == 'adaptive':      # cap of every detector ring from its mean counts (poisson_adaptive_cap)
+                    chi_fft_R = torch.minimum(chi_fft_R, poisson_cap)
+                elif poisson_clip is not False:      # fixed cap: stable, unbiased for counts per pixel >~ 1/(2*cap)
+                    chi_fft_R = chi_fft_R.clamp_max(float(poisson_clip))
 
-            elif noise_model == 'gaussian':
+            elif update_model == 'gaussian':
                 I_m = amplitudes_patches.pow(2)
                 I_c = a_psi_fft.pow(2)
                 I_ref = I_c.amax(dim=(-2, -1), keepdim=True)
@@ -1670,6 +1876,13 @@ def LSQML_engine(iter_max, s_O, s_P,
 
 
             chi_fft_R *= detector_mask_GPU
+            if cbed_blur_on:
+                chi_fft_R = chi_fft_R * blur_valid
+                if fit_blur:      # kernel fit with the residual and the variance of the noise model in use
+                    blur_v = I_ref if noise_model == 'gaussian' else a_psi_fft.pow(2) + (0.375 if noise_model == 'anscombe' else 0)
+                    blur_R = 0.5 * (I_m / (I_c + e_f) - 1) * detector_mask_GPU * blur_valid if noise_model == 'poisson' else chi_fft_R   # unclipped: the clip biases the kernel low
+                    accumulate_cbed_blur(blur_sum, I_psi, blur_R, blur_v, blur_d_otf, detector_mask_GPU * blur_valid)
+                chi_fft_R = cbed_blur(chi_fft_R, blur_otf)      # adjoint of the blur (symmetric kernel)
 
             chi_fft = psi_fft * chi_fft_R.to(torch.complex64)
             chi = ifft2(ifftshift(chi_fft, dim=(-2, -1)), dim=(-2, -1))
@@ -1740,9 +1953,12 @@ def LSQML_engine(iter_max, s_O, s_P,
                 chi = gPrb_i
 
             I_m = amplitudes_patches.pow(2)
-            I_c = sum_states(psi_fft.abs().pow(2))
+            I_c = a_psi_fft.pow(2) if cbed_blur_on else sum_states(psi_fft.abs().pow(2))
             A_c = I_c.sqrt()
             m = detector_mask_GPU
+            if i == poisson_start_iteration - 1:
+                I_m_sum += (I_m * m).sum()
+                I_c_sum += (I_c * m).sum()
 
             if noise_model == 'amplitude':
                 err_u += ((amplitudes_patches - A_c) * m).pow(2).sum()
@@ -1769,6 +1985,12 @@ def LSQML_engine(iter_max, s_O, s_P,
         err[i] = err_u / err_d
         if pc_active:
             pc_shift[i] = update_scan_positions_gn(posset_blocks, pos_g, pos_H, Oy, Ox, dy, dx, s_position_correction)
+        if fit_blur:
+            update_cbed_blur_gn(blur_par, blur_sum, fit_blur_sigma, fit_blur_gamma, s_cbed_blur, blur_par_max)
+            blur_otf, *blur_d_otf = build_cbed_blur_otf(dy, dx, blur_par[0], blur_par[1], device)
+        if cbed_blur_on:
+            blur_history[i, 0] = blur_par[0].clamp_min(0).sqrt()
+            blur_history[i, 1] = blur_par[1]
 
         posset_GPU = torch.cat(posset_blocks, dim=0)
 
@@ -1827,7 +2049,7 @@ def LSQML_engine(iter_max, s_O, s_P,
                 object_GPU = object_GPU.abs() * torch.exp(1j * object_phase_GPU)
             else:
                 object_GPU = rh_constraint(object_GPU.reshape(n_obj_2D, Oy, Ox), n_obj_2D, rh_hardThreshold=0).reshape(n_object_state, n_slice, Oy, Ox)
-
+                
         if POA:
             object_GPU = torch.exp(1j * object_phase_GPU) if object_phase_update else POA_constraint(object_GPU)
 
@@ -1917,8 +2139,9 @@ def LSQML_engine(iter_max, s_O, s_P,
         # print_and_log(f'Final Newton Decrement: {app_parameters["newton_decrement_history"][-1]:.3e}')
 
     opr_parameters = collect_opr_parameters(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU, sy, sx, n_opr_mode, s_opr, opr_start_iteration, opr_smooth_sigma)
+    blur_parameters = collect_cbed_blur_parameters(blur_par, blur_history if cbed_blur_on else None, cbed_blur_model, s_cbed_blur, cbed_blur_start_iteration)
 
-    return msLSQML_Obj, msLSQML_Prb, Prb_EW, msLSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset, cbed_comparison, app_parameters, opr_parameters, Obj_phase
+    return msLSQML_Obj, msLSQML_Prb, Prb_EW, msLSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset, cbed_comparison, app_parameters, opr_parameters, Obj_phase, blur_parameters
 
 
 
@@ -1932,6 +2155,8 @@ def ePIE_engine(iter_max, s_O, s_P,
                 position_clustering=False,
                 plot_cluster=False,
                 noise_model='amplitude',
+                poisson_clip='adaptive',
+                poisson_start_iteration=0,   # noise_model 'poisson': amplitude updates before this iteration, 0 = off
                 detector_mask=None,
                 e_f=1e-9,
                 alpha_O=0,
@@ -1956,6 +2181,11 @@ def ePIE_engine(iter_max, s_O, s_P,
                 s_opr=0.5,
                 opr_start_iteration=None,
                 opr_smooth_sigma=0,
+                s_cbed_blur=0,               # step of the effective CBED blur kernel update, 0 = off
+                cbed_blur_model='gaussian',  # fitted kernel: 'gaussian', 'lorentzian' or 'voigt' (Gaussian convolved with Lorentzian)
+                cbed_blur_sigma=0,           # detector pixels, Gaussian std. of the blur kernel (start value if fitted, else fixed), 0 = none
+                cbed_blur_gamma=0,           # detector pixels, Lorentzian width of the blur kernel (start value if fitted, else fixed), 0 = none
+                cbed_blur_start_iteration=None,
                 POA=False,
                 l2_fft_lambdaTikhonov=0,
                 l1_fft_softThreshold=0,
@@ -1973,8 +2203,8 @@ def ePIE_engine(iter_max, s_O, s_P,
     Block-wise ePIE updates of the object and probe; alpha_O, alpha_P > 0 switch to the regularized rPIE update.
     Inputs and options are the same as LSQML_engine (without the LSQ step epsilons e_g, e_LSQ).
     Returns object, probe, probe exit waves, error history, mean position shift history, corrected posset,
-    CBED comparison, adaptive propagator parameters, OPR parameters and the unwrapped object phase (None if
-    object_phase_update is off).
+    CBED comparison, adaptive propagator parameters, OPR parameters, the unwrapped object phase (None if
+    object_phase_update is off) and the effective CBED blur kernel parameters (None if off).
     """
 
     if device is None:
@@ -2010,6 +2240,16 @@ def ePIE_engine(iter_max, s_O, s_P,
         raise ValueError("fft_constraint_domain must be 'complex' or 'log'")
     if fft_constraint_domain == 'log' and not object_phase_update:
         raise ValueError("fft_constraint_domain = 'log' needs object_phase_update = True (the wrapped phase has 2*pi jumps)")
+    if cbed_blur_model not in ('gaussian', 'lorentzian', 'voigt'):
+        raise ValueError("cbed_blur_model must be 'gaussian', 'lorentzian' or 'voigt'")
+    if not (isinstance(poisson_clip, bool) or poisson_clip == 'adaptive' or (isinstance(poisson_clip, (int, float)) and poisson_clip > 0)):
+        raise ValueError("poisson_clip must be True, False, 'adaptive' or a positive number (cap of the Poisson update factor)")
+    cbed_blur_on = s_cbed_blur > 0 or cbed_blur_sigma > 0 or cbed_blur_gamma > 0
+    if cbed_blur_start_iteration is None:
+        cbed_blur_start_iteration = 0.25 * iter_max
+    cbed_blur_start_iteration = int(np.ceil(cbed_blur_start_iteration))
+    poisson_start_iteration = int(np.ceil(poisson_start_iteration)) if noise_model == 'poisson' else 0
+    cbed_blur_start_iteration = max(cbed_blur_start_iteration, poisson_start_iteration)
 
     if pc_start_iteration is None:
         pc_start_iteration = 0.25 * iter_max
@@ -2034,12 +2274,16 @@ def ePIE_engine(iter_max, s_O, s_P,
 
     print_and_log(f'Initialized Slice Thickness: {slice_thickness} Å')
     print_and_log('')
-    print_and_log(f'############### LSQML Iteration Parameters ###############')
+    print_and_log(f'############### ePIE Iteration Parameters ################')
     print_and_log(f"Device Using: {device}")
     print_and_log(f'Number of Iterations: {iter_max}')
     print_and_log(f'Step for Updating Object: {s_O}')
     print_and_log(f'Step for Updating Probe: {s_P}')
     print_and_log(f'Noise Model: {noise_model}')
+    if noise_model == 'poisson':
+        print_and_log(f'Poisson Update Clipped: {poisson_clip}')
+        if poisson_start_iteration > 0:
+            print_and_log(f'Start for Poisson Update: {poisson_start_iteration}th iteration (amplitude update before)')
     print_and_log(f'Epsilon for Recipro Optim: {e_f}')
     print_and_log(f'rPIE-alpha for Object: {alpha_O }')
     print_and_log(f'rPIE-alpha for Probe: {alpha_P}')
@@ -2092,12 +2336,23 @@ def ePIE_engine(iter_max, s_O, s_P,
         print_and_log(f'    Step for OPR: {s_opr}')
         print_and_log(f'    Start for OPR: {opr_start_iteration}th iteration')
         print_and_log(f'    Smoothing Sigma of OPR Weights: {opr_smooth_sigma} scan pixels')
+    if cbed_blur_on:
+        print_and_log(f'')
+        print_and_log(f'Effective CBED Blur Activited:')
+        print_and_log(f'    Blur Kernel Model: {cbed_blur_model}')
+        print_and_log(f'    Initial Gaussian Sigma: {cbed_blur_sigma} pixels')
+        print_and_log(f'    Initial Lorentzian Gamma: {cbed_blur_gamma} pixels')
+        print_and_log(f'    Step for Blur Kernel Update: {s_cbed_blur}')
+        print_and_log(f'    Start for Blur Kernel Update: {cbed_blur_start_iteration}th iteration')
 
     wavelength = calculate_wavelength(Voltage)
     propagators = np.fft.fftshift(np.exp(-1j*2*np.pi/wavelength*0.5*slice_thickness*k_theta**2))
 
     data_4D[data_4D < 0] = 0
     data_4D_sqrt_GPU = torch.from_numpy(np.reshape(np.sqrt(data_4D, dtype=np.float32), (N_pos, dy, dx))).to(device)
+    if noise_model == 'poisson' and poisson_clip == 'adaptive':
+        poisson_cap = poisson_adaptive_cap(data_4D_sqrt_GPU, torch.from_numpy(np.asarray(detector_mask)).to(device))
+        print_and_log(f'Adaptive Poisson Cap: {poisson_cap.min().item():.1f} (brightest ring) to {poisson_cap.max().item():.1f} (darkest ring)')
     proben_GPU = torch.from_numpy(proben0.astype(np.complex64)).to(device)
     object_GPU = torch.from_numpy(objectn.astype(np.complex64)).to(device)
     posset_GPU = torch.from_numpy(posset.astype(np.float32)).to(device)
@@ -2145,6 +2400,17 @@ def ePIE_engine(iter_max, s_O, s_P,
 
     detector_mask_GPU = torch.from_numpy(detector_mask).to(device=device, dtype=torch.float32)
 
+    # effective CBED blur: A = sqrt(K * sum_states |Psi|^2), K a Gaussian convolved with a Lorentzian, parameters [sigma^2, gamma]
+    blur_par = blur_otf = blur_d_otf = None
+    if cbed_blur_on:
+        fit_blur_sigma = cbed_blur_model in ('gaussian', 'voigt')
+        fit_blur_gamma = cbed_blur_model in ('lorentzian', 'voigt')
+        blur_par = torch.tensor([float(cbed_blur_sigma)**2, float(cbed_blur_gamma)], dtype=torch.float32, device=device)
+        blur_par_max = torch.tensor([(min(dy, dx) / 8)**2, min(dy, dx) / 8], dtype=torch.float32, device=device)
+        blur_sum = torch.zeros(5, dtype=torch.float32, device=device)
+        blur_history = torch.zeros((iter_max, 2), dtype=torch.float32, device=device)
+        blur_otf, *blur_d_otf = build_cbed_blur_otf(dy, dx, blur_par[0], blur_par[1], device)
+
     if probe_fit or probe_support_mask:
         basis, apeture_mask = build_pupil_phase_basis(dy, dx, alpha, aperture_radius, device)
 
@@ -2166,6 +2432,18 @@ def ePIE_engine(iter_max, s_O, s_P,
         fit_tilt = s_apc_theta > 0 and i >= apc_start_iteration
         fit_thickness = s_apc_thickness > 0 and i >= apc_start_iteration
         pc_active = s_position_correction > 0 and i >= pc_start_iteration and (i - pc_start_iteration) % pc_interval == 0
+        fit_blur = s_cbed_blur > 0 and i >= cbed_blur_start_iteration
+        if fit_blur:
+            blur_sum.zero_()
+
+        update_model = 'amplitude' if i < poisson_start_iteration else noise_model
+        if i == poisson_start_iteration - 1:
+            I_m_sum = I_c_sum = 0
+        if i == poisson_start_iteration and i > 0:      # the amplitude updates leave the total intensity too low at low dose
+            I_scale = (I_m_sum / I_c_sum).sqrt()
+            proben_GPU = proben_GPU * I_scale
+            if opr_weights_GPU is not None:
+                opr_weights_GPU = opr_weights_GPU * I_scale
 
         if adaptive_propagator:
             prop_tilt_g.zero_()
@@ -2227,42 +2505,58 @@ def ePIE_engine(iter_max, s_O, s_P,
                     Prb_ms.append(ifft2(psifft, dim=(-2, -1)))
 
             psi_fft = fftshift(fft2(psi, dim=(-2, -1)), dim=(-2, -1))
-            a_psi_fft = sum_states(psi_fft.abs().pow(2)).sqrt()
+            if cbed_blur_on:
+                I_psi = sum_states(psi_fft.abs().pow(2))
+                a_psi_fft, blur_valid = blurred_amplitude(I_psi, blur_otf)       # blurred model amplitude
+            else:
+                a_psi_fft = sum_states(psi_fft.abs().pow(2)).sqrt()
             if fit_tilt or fit_thickness:
                 accumulate_adaptive_propagator(
                     prop_tilt_g, prop_tilt_H, prop_tilt_c, prop_thick_sum,
                     theta_x_map, theta_y_map, thickness_param, poss_1D.long(),
                     Prb_ms, Illuminated_patches, psi_fft, amplitudes_patches,
                     a_psi_fft, propagators_block, k_theta_GPU, wavelength, detector_mask_GPU, dy, dx, device,
-                    fit_tilt=fit_tilt, fit_thickness=fit_thickness)
+                    fit_tilt=fit_tilt, fit_thickness=fit_thickness, blur_otf=blur_otf)
 
             if pc_active:
                 accumulate_position(
                     pos_g, pos_H, poss_1D.long(), Prb_ms, Illuminated_patches, psi_fft, amplitudes_patches,
-                    a_psi_fft, propagators_block, detector_mask_GPU, dy, dx, device)
+                    a_psi_fft, propagators_block, detector_mask_GPU, dy, dx, device, blur_otf=blur_otf)
 
 
-            if noise_model == 'amplitude':
+            if update_model == 'amplitude':
                 chi_fft_R = amplitudes_patches / (a_psi_fft + e_f) - 1
 
-            elif noise_model == 'anscombe':
+            elif update_model == 'anscombe':
                 I_m = amplitudes_patches.pow(2)
                 I_c = a_psi_fft.pow(2)
                 chi_fft_R = (I_m + 0.375).sqrt() / ((I_c + 0.375).sqrt() + e_f) - 1
 
-            elif noise_model == 'poisson':
+            elif update_model == 'poisson':
                 I_m = amplitudes_patches.pow(2)
                 I_c = a_psi_fft.pow(2)
                 chi_fft_R = 0.5 * (I_m / (I_c + e_f) - 1)
-                chi_fft_R = torch.minimum(chi_fft_R, amplitudes_patches / (a_psi_fft + e_f))
+                if poisson_clip is True:      # stable, but biased low where the counts per pixel are << 1 (see NOISE_MODEL_BIAS.md)
+                    chi_fft_R = torch.minimum(chi_fft_R, amplitudes_patches / (a_psi_fft + e_f))
+                elif poisson_clip == 'adaptive':      # cap of every detector ring from its mean counts (poisson_adaptive_cap)
+                    chi_fft_R = torch.minimum(chi_fft_R, poisson_cap)
+                elif poisson_clip is not False:      # fixed cap: stable, unbiased for counts per pixel >~ 1/(2*cap)
+                    chi_fft_R = chi_fft_R.clamp_max(float(poisson_clip))
 
-            elif noise_model == 'gaussian':
+            elif update_model == 'gaussian':
                 I_m = amplitudes_patches.pow(2)
                 I_c = a_psi_fft.pow(2)
                 I_ref = I_c.amax(dim=(-2, -1), keepdim=True)
                 chi_fft_R = (I_m - I_c) / (2 * I_ref + e_f)
 
             chi_fft_R *= detector_mask_GPU
+            if cbed_blur_on:
+                chi_fft_R = chi_fft_R * blur_valid
+                if fit_blur:      # kernel fit with the residual and the variance of the noise model in use
+                    blur_v = I_ref if noise_model == 'gaussian' else a_psi_fft.pow(2) + (0.375 if noise_model == 'anscombe' else 0)
+                    blur_R = 0.5 * (I_m / (I_c + e_f) - 1) * detector_mask_GPU * blur_valid if noise_model == 'poisson' else chi_fft_R   # unclipped: the clip biases the kernel low
+                    accumulate_cbed_blur(blur_sum, I_psi, blur_R, blur_v, blur_d_otf, detector_mask_GPU * blur_valid)
+                chi_fft_R = cbed_blur(chi_fft_R, blur_otf)      # adjoint of the blur (symmetric kernel)
 
             chi_fft = psi_fft * chi_fft_R.to(torch.complex64)
             chi = ifft2(ifftshift(chi_fft, dim=(-2, -1)), dim=(-2, -1))
@@ -2305,9 +2599,12 @@ def ePIE_engine(iter_max, s_O, s_P,
                 chi = gPrb_i
 
             I_m = amplitudes_patches.pow(2)
-            I_c = sum_states(psi_fft.abs().pow(2))
+            I_c = a_psi_fft.pow(2) if cbed_blur_on else sum_states(psi_fft.abs().pow(2))
             A_c = I_c.sqrt()
             m = detector_mask_GPU
+            if i == poisson_start_iteration - 1:
+                I_m_sum += (I_m * m).sum()
+                I_c_sum += (I_c * m).sum()
 
             if noise_model == 'amplitude':
                 err_u += ((amplitudes_patches - A_c) * m).pow(2).sum()
@@ -2333,6 +2630,12 @@ def ePIE_engine(iter_max, s_O, s_P,
         err[i] = err_u / err_d
         if pc_active:
             pc_shift[i] = update_scan_positions_gn(posset_blocks, pos_g, pos_H, Oy, Ox, dy, dx, s_position_correction)
+        if fit_blur:
+            update_cbed_blur_gn(blur_par, blur_sum, fit_blur_sigma, fit_blur_gamma, s_cbed_blur, blur_par_max)
+            blur_otf, *blur_d_otf = build_cbed_blur_otf(dy, dx, blur_par[0], blur_par[1], device)
+        if cbed_blur_on:
+            blur_history[i, 0] = blur_par[0].clamp_min(0).sqrt()
+            blur_history[i, 1] = blur_par[1]
 
         posset_GPU = torch.cat(posset_blocks, dim=0)
 
@@ -2463,8 +2766,9 @@ def ePIE_engine(iter_max, s_O, s_P,
         # print_and_log(f'Final Newton Decrement: {app_parameters["newton_decrement_history"][-1]:.3e}')
 
     opr_parameters = collect_opr_parameters(opr_modes_GPU, opr_weights_GPU, opr_scale_GPU, proben_GPU, sy, sx, n_opr_mode, s_opr, opr_start_iteration, opr_smooth_sigma)
+    blur_parameters = collect_cbed_blur_parameters(blur_par, blur_history if cbed_blur_on else None, cbed_blur_model, s_cbed_blur, cbed_blur_start_iteration)
 
-    return ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset, cbed_comparison, app_parameters, opr_parameters, Obj_phase
+    return ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset, cbed_comparison, app_parameters, opr_parameters, Obj_phase, blur_parameters
 
 
 
@@ -2474,6 +2778,7 @@ def calculate_iterPtycho_CBED(objectn, proben, posset, pos_ids, Voltage, slice_t
                               subpixel_position=True,
                               app_parameters=None,
                               opr_parameters=None,
+                              blur_parameters=None,
                               device=None,
                               chunk=64,
                               ):
@@ -2481,7 +2786,8 @@ def calculate_iterPtycho_CBED(objectn, proben, posset, pos_ids, Voltage, slice_t
 
     Same forward model as LSQML_engine / ePIE_engine: mixed-state probe (with the OPR variation of the dominant state
     when opr_parameters is given), sub-pixel shift, multislice propagation (with the local tilts and the optimized slice
-    thickness when app_parameters is given), mixed-state object, incoherent sum over all states.
+    thickness when app_parameters is given), mixed-state object, incoherent sum over all states, effective CBED blur kernel
+when blur_parameters is given.
     objectn: (n_slice, Oy, Ox) or (n_object_state, n_slice, Oy, Ox); proben: (n_state, dy, dx) as returned by the engine;
     posset: the (corrected) positions returned by the engine; pos_ids: scan position indices iy*sx + ix.
     """
@@ -2520,6 +2826,10 @@ def calculate_iterPtycho_CBED(objectn, proben, posset, pos_ids, Voltage, slice_t
         opr_weights = torch.from_numpy(opr_parameters['opr_weights'].reshape(-1, K).astype(np.complex64)).to(device)
         opr_scale = torch.from_numpy(opr_parameters['opr_scale'].reshape(-1).astype(np.float32)).to(device)
 
+    blur_otf = None
+    if blur_parameters is not None:
+        blur_otf = build_cbed_blur_otf(dy, dx, torch.tensor(blur_parameters['sigma']**2, device=device), torch.tensor(blur_parameters['gamma'], device=device), device)[0]
+
     y_ind = torch.arange(dy, device=device, dtype=torch.int32)
     x_ind = torch.arange(dx, device=device, dtype=torch.int32)
     out = []
@@ -2543,5 +2853,8 @@ def calculate_iterPtycho_CBED(objectn, proben, posset, pos_ids, Voltage, slice_t
                 if s != n_slice - 1:
                     psi = ifft2(fft2(psi, dim=(-2, -1)) * propagators_block, dim=(-2, -1))
             psi_fft = fftshift(fft2(psi, dim=(-2, -1)), dim=(-2, -1))
-            out.append(sum_states(psi_fft.abs().pow(2)).cpu().numpy())
+            I_c = sum_states(psi_fft.abs().pow(2))
+            if blur_otf is not None:
+                I_c = cbed_blur(I_c, blur_otf).clamp_min(0)
+            out.append(I_c.cpu().numpy())
     return np.concatenate(out, axis=0)
