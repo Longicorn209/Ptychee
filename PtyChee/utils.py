@@ -43,6 +43,17 @@ def get_log_dir():
 
 
 
+def set_log_dir(log_dir):
+    """Use an existing directory (or None: a new one at the next message) as run directory. Returns the previous one."""
+    global _LOG_DIR
+    if log_dir is not None and not os.path.isdir(log_dir):
+        raise FileNotFoundError(f'result directory not found: {log_dir}')
+    previous = _LOG_DIR
+    _LOG_DIR = log_dir
+    return previous
+
+
+
 def print_and_log(message):
     """Print a message and append it to the log file of this run. Returns the run directory."""
     print(message)

@@ -12,7 +12,7 @@ from matplotlib.colors import hsv_to_rgb
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 import tifffile
 
-from .utils import get_subplot_grid, RGB_Complex_Plot, print_and_log, Power_Spectrum_Log, rotate
+from .utils import get_subplot_grid, RGB_Complex_Plot, print_and_log, get_log_dir, Power_Spectrum_Log, rotate
 from .report import show_figure, show_pending, resolve_show, report_full, report_stack, report_curves, report_cbed_picker, report_virtual_detector, report_position_map, report_vector_map
 
 # Display of the figures (show_results of every function below):
@@ -49,13 +49,30 @@ def curl_curve_plot(test_angle_range, mean_curl, mean_curl_flip, save_results=Tr
 
 
 
-def iter_error_plot(err, save_results=True, show_results=None):
+def iter_error_plot(err, save_results=True, show_results=None, resumed=False):
     """Plot the error of the iterative reconstruction against the iteration number.
     save_results: save the figures and data into the run directory.
+    resumed: continued run (resume_dir), err is appended to convergence_curve.txt of the run directory. The iteration
+    numbers at which the runs were continued are kept in the header of this file and marked in the figure.
     """
+
+    resume_points = []
+    err_file = os.path.join(get_log_dir(), "convergence_curve.txt")
+    if resumed and os.path.exists(err_file):
+        with open(err_file) as f:
+            header = f.readline()
+        if header.startswith('# resumed after iterations:'):
+            resume_points = [int(v) for v in header.split(':')[1].split()]
+        err_before = np.loadtxt(err_file, ndmin=1)
+        resume_points.append(len(err_before))
+        err = np.concatenate([err_before, err])
 
     plt.figure(figsize=(6,4))
     plt.semilogy(range(len(err[1:])), err[1:])
+    for k, n in enumerate(resume_points):
+        plt.axvline(n - 1.5, color='red', linestyle='--', linewidth=1, label='resumed' if k == 0 else None)
+    if resume_points:
+        plt.legend()
 
     plt.xlabel("Iteration")
     plt.ylabel("Error")
@@ -69,11 +86,13 @@ def iter_error_plot(err, save_results=True, show_results=None):
 
     if save_results:
         #np.save(os.path.join(_LOG_DIR, "convergence_curve.npy"), err)
-        np.savetxt(os.path.join(_LOG_DIR, "convergence_curve.txt"), err)
+        np.savetxt(os.path.join(_LOG_DIR, "convergence_curve.txt"), err,
+                   header='resumed after iterations: ' + ' '.join(map(str, resume_points)) if resume_points else '')
         outfile = os.path.join(_LOG_DIR, "convergence_curve.png")
         plt.savefig(outfile, dpi=300)
 
-    report_curves('error', 'Convergence curve', [('error', np.arange(len(err[1:])), err[1:])], xlabel='Iteration', ylabel='Error', logy=True)
+    report_curves('error', 'Convergence curve', [('error', np.arange(len(err[1:])), err[1:])], xlabel='Iteration', ylabel='Error', logy=True,
+                  vlines=[(n - 1.5, f'resume {k+1}') for k, n in enumerate(resume_points)])
     show_figure(None, show_results, title=False)
 
 
@@ -1974,5 +1993,5 @@ def CBED_picker_report(background, pick_iy, pick_ix, measured, calculated):
 
 
 def virtual_detector_report(rings, edges, paCBED, center_dy, center_dx, aperture_radius):
-    """Report only: interactive virtual annular detector from the ring images of vSTEM_rings."""
+    """Report only: interactive virtual annular detector from the ring images of vSTEM."""
     report_virtual_detector('Interactive virtual detector', rings, edges, paCBED, center_dy, center_dx, aperture_radius)

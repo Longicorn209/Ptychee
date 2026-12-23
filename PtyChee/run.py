@@ -192,6 +192,8 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
         object_phase_update = False,             # update the object phase directly (chain rule on O = A exp(i phi)), the phase is not wrapped into +-pi
         fft_constraint_domain = 'complex',       # 'complex': L2/L1/L0 FFT constraints act on the complex object O, 'log': on log O = ln|O| + i*phase with the unwrapped phase (needs object_phase_update = True)
 
+        resume_dir = None,                       # continue from the object, probe and corrected positions in this result directory, e.g. 'results/20261223_120000'; results are saved there again
+        random_seed = None,                      # seed of the random block order and of the object state noise, for repeatable runs, None = not fixed
         device = None,                           # specify the GPU device, or 'mps' for Apple, or use "cpu"
 
         plot_and_save_err = True,
@@ -236,10 +238,15 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
     proben0, k_theta = initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, n_state)
     objectn = inialize_iterPtycho_object_multislice(data_shape, posset, n_slice, Obj_pad = Obj_pad)
     objectn, object_state_occupancy = initialize_iterPtycho_object_mixstates(objectn, n_object_state, occupancy = object_state_occupancy, init_noise = object_state_init_noise)
+    posset_start = posset
+    if resume_dir is not None:
+        posset_start, proben0, objectn, states_loaded = load_iterPtycho_results(resume_dir, posset, proben0, objectn, scan_rotation_angle, scan_flip)
+        if states_loaded and object_state_start_iteration is None:
+            object_state_start_iteration = 0      # the object states are already separated
 
     LSQML_results = LSQML_engine(iter_max, s_O, s_P,
                 data_4D, Voltage, alpha, aperture_radius,
-                posset, proben0, objectn, slice_thickness, k_theta,
+                posset_start, proben0, objectn, slice_thickness, k_theta,
                 device = device,
                 n_block = n_block,
                 position_clustering = position_clustering,
@@ -286,6 +293,7 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
                 FFT_phase_offset = FFT_phase_offset,
                 object_phase_update = object_phase_update,
                 fft_constraint_domain = fft_constraint_domain,
+                random_seed = random_seed,
     )
     LSQML_Obj, LSQML_Prb, Prb_EW, LSQML_err, Obj_LSQ_step, Prb_LSQ_step, pc_mean_shift, posset_pc, cbed_comparison, app_parameters, opr_parameters, LSQML_Obj_phase, blur_parameters = LSQML_results
 
@@ -295,7 +303,7 @@ def run_LSQML(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, sca
                    object_shape=list(LSQML_Obj.shape), probe_states=n_state, slices=n_slice)
     report_section('Convergence')
     if plot_and_save_err:
-        iter_error_plot(LSQML_err, save_results=save_results)
+        iter_error_plot(LSQML_err, save_results=save_results, resumed=resume_dir is not None)
     if plot_and_save_LSQ_step:
         iterPtycho_LSQ_step_plot(Obj_LSQ_step, Prb_LSQ_step, save_results=save_results)
     if plot_and_save_CBED_comparison:
@@ -409,6 +417,8 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
         object_phase_update = False,             # update the object phase directly (chain rule on O = A exp(i phi)), the phase is not wrapped into +-pi
         fft_constraint_domain = 'complex',       # 'complex': L2/L1/L0 FFT constraints act on the complex object O, 'log': on log O = ln|O| + i*phase with the unwrapped phase (needs object_phase_update = True)
 
+        resume_dir = None,                       # continue from the object, probe and corrected positions in this result directory, e.g. 'results/20261223_120000'; results are saved there again
+        random_seed = None,                      # seed of the random block order and of the object state noise, for repeatable runs, None = not fixed
         device = None,                           # specify the GPU device, or 'mps' for Apple, or use "cpu"
 
         plot_and_save_err = True,
@@ -451,10 +461,15 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
     proben0, k_theta = initialize_iterPtycho_probe_mixstates(paCBED, reciprocalSpace_pixel_size, Voltage, defocus, n_state)
     objectn = inialize_iterPtycho_object_multislice(data_shape, posset, n_slice, Obj_pad = Obj_pad)
     objectn, object_state_occupancy = initialize_iterPtycho_object_mixstates(objectn, n_object_state, occupancy = object_state_occupancy, init_noise = object_state_init_noise)
+    posset_start = posset
+    if resume_dir is not None:
+        posset_start, proben0, objectn, states_loaded = load_iterPtycho_results(resume_dir, posset, proben0, objectn, scan_rotation_angle, scan_flip)
+        if states_loaded and object_state_start_iteration is None:
+            object_state_start_iteration = 0      # the object states are already separated
 
     ePIE_results = ePIE_engine(iter_max, s_O, s_P,
                 data_4D, Voltage, alpha, aperture_radius, 
-                posset, proben0, objectn, slice_thickness, k_theta,
+                posset_start, proben0, objectn, slice_thickness, k_theta,
                 device = device,
                 n_block = n_block, 
                 position_clustering = position_clustering, 
@@ -501,6 +516,7 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
                 FFT_phase_offset = FFT_phase_offset,
                 object_phase_update = object_phase_update,
                 fft_constraint_domain = fft_constraint_domain,
+                random_seed = random_seed,
     )
     ePIE_Obj, ePIE_Prb, Prb_EW, ePIE_err, pc_mean_shift, posset_pc, cbed_comparison, app_parameters, opr_parameters, ePIE_Obj_phase, blur_parameters = ePIE_results
 
@@ -512,7 +528,7 @@ def run_ePIE(file, data_4D, Voltage, alpha, scan_step, scan_rotation_angle, scan
                    object_shape=list(ePIE_Obj.shape), probe_states=n_state, slices=n_slice)
     report_section('Convergence')
     if plot_and_save_err:
-        iter_error_plot(ePIE_err, save_results=save_results)
+        iter_error_plot(ePIE_err, save_results=save_results, resumed=resume_dir is not None)
     if plot_and_save_CBED_comparison:
         iterPtycho_CBED_comparison_plot(cbed_comparison, save_results=save_results)
     report_section('Object')
@@ -877,11 +893,12 @@ def run_vSTEM(file, data_4D,
 
     *_ , aperture_radius, center_dx, center_dy = PACBED_identify(data_4D, BF_threshold=0.5)
 
-    vSTEM_siries = vSTEM(data_4D,
+    vSTEM_siries, rings, ring_edges = vSTEM(data_4D,
         center_dy,
         center_dx,
         aperture_radius,
         radius_list = radius_list,
+        return_rings = True,
     )
 
     print_and_log('')
@@ -889,7 +906,6 @@ def run_vSTEM(file, data_4D,
     report_metrics(aperture_radius_px=aperture_radius, center_dy=center_dy, center_dx=center_dx)
     vSTEM_plot(vSTEM_siries, radius_list, save_results=save_results)
     if report_full() and report_virtual_detector:
-        rings, ring_edges = vSTEM_rings(data_4D, center_dy, center_dx, aperture_radius)
         virtual_detector_report(rings, ring_edges, data_4D.mean(axis=(0, 1)), center_dy, center_dx, aperture_radius)
 
     return vSTEM_siries

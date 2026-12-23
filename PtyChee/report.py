@@ -19,7 +19,7 @@ import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 
-from .utils import print_and_log, get_log_dir
+from .utils import print_and_log, get_log_dir, set_log_dir
 from ._report_js import REPORT_CSS, REPORT_JS
 
 
@@ -476,6 +476,9 @@ def ptychee_run(method):
             mode = p.get('report', None)
             if mode not in (None, False, 'full', 'light'):
                 raise ValueError("report must be 'full', 'light' or None")
+            resume_dir = p.get('resume_dir', None)
+            if resume_dir is not None:      # continue in the directory of the earlier run
+                prev_dir = set_log_dir(resume_dir)
             prev_show, prev_report = _RUN_SHOW, _REPORT
             _RUN_SHOW = show
             own_report = mode and _REPORT is None
@@ -496,6 +499,8 @@ def ptychee_run(method):
                     finally:
                         _REPORT = prev_report
                 _RUN_SHOW = prev_show
+                if resume_dir is not None:
+                    set_log_dir(prev_dir)
                 if show == 'end' and prev_show is None:
                     show_pending()
         return wrapper

@@ -4,6 +4,8 @@ Date: November 2026
 Description: "iterative ptychogrphay"
 """
 
+import os
+import shutil
 import numpy as np
 import time
 
@@ -268,6 +270,47 @@ def initialize_iterPtycho_object_mixstates(objectn, n_object_state, occupancy=No
         print_and_log(f'Object State Initial Phase Noise: {init_noise} rad')
 
     return objectn, occupancy.astype(np.float32)
+
+
+
+def load_iterPtycho_results(resume_dir, posset, proben0, objectn, scan_rotation_angle, scan_flip):
+    """Start values of a continued reconstruction from the files of an earlier run in resume_dir.
+
+    Reads the object (Object_States_Complex.npy for several object states, otherwise Object_Complex.npy), the probe
+    (Probe_Complex.npy) and, if the positions were corrected, their shifts (scan_position_shift.txt). posset, proben0 and
+    objectn are the initial values of this run, their shapes have to match. The files are first copied to
+    resume_dir/before_resume_<time>, because the continued run overwrites them.
+    Returns posset, proben, objectn and whether separate object states were loaded.
+    """
+    files = {name: os.path.join(resume_dir, name) for name in ('Object_Complex.npy', 'Object_States_Complex.npy', 'Probe_Complex.npy', 'scan_position_shift.txt',
+                                                                  'Object_Phase.tif', 'Object_Phase.png', 'Object_Phase.npy', 'Probe_Complex.png', 'Probe_Comparison.png')}      # this line is only copied
+    states_loaded = objectn.shape[0] > 1 and os.path.exists(files['Object_States_Complex.npy'])
+    obj = np.load(files['Object_States_Complex.npy' if states_loaded else 'Object_Complex.npy'])
+    prb = np.load(files['Probe_Complex.npy'])
+    if obj.shape != (objectn.shape if states_loaded else objectn.shape[1:]) or prb.shape != proben0.shape:
+        raise ValueError(f'resume_dir: object {obj.shape} and probe {prb.shape} do not match this run, object {objectn.shape} and probe {proben0.shape} (same data crop, n_slice, n_state, n_object_state and Obj_pad needed)')
+    objectn = (obj if states_loaded else objectn * obj).astype(np.complex64)      # single-state object: keeps the noise that separates the object states
+
+    if os.path.exists(files['scan_position_shift.txt']):      # shifts in the scan frame -> object frame (inverse of position_correction_plot)
+        table = np.loadtxt(files['scan_position_shift.txt'], ndmin=2)
+        theta_r = np.pi * scan_rotation_angle / 180 * (-1 if scan_flip else 1)
+        shift = np.dot(np.array([[np.cos(theta_r), np.sin(theta_r)], [-np.sin(theta_r), np.cos(theta_r)]]), table[:, 3:5].T).T
+        if scan_flip:
+            shift[:, 1] *= -1
+        posset = posset.copy()
+        posset[table[:, 0].astype(np.int64), 2:4] += shift
+
+    backup_dir = os.path.join(resume_dir, 'before_resume_' + time.strftime('%Y%m%d_%H%M%S'))
+    os.makedirs(backup_dir)
+    for path in files.values():
+        if os.path.exists(path):
+            shutil.copy2(path, backup_dir)
+
+    print_and_log('')
+    print_and_log(f'Resume from: {resume_dir}')
+    print_and_log(f'    Corrected Scan Positions Loaded: {os.path.exists(files["scan_position_shift.txt"])}')
+    print_and_log(f'    Earlier Results Copied to: {backup_dir}')
+    return posset, prb.astype(np.complex64), objectn, states_loaded
 
 
 
@@ -1467,6 +1510,7 @@ def LSQML_engine(iter_max, s_O, s_P,
                 FFT_phase_offset=None,
                 object_phase_update=False,   # True: the object phase is updated directly (O = A exp(i phi), chain rule) and kept unwrapped
                 fft_constraint_domain='complex',   # 'complex': L2/L1/L0 Fourier constraints on the object, 'log': on log O = ln A + i*phi with the unwrapped phase (needs object_phase_update)
+                random_seed=None,            # seed of the random block order and of the object state noise (torch.manual_seed), None = not fixed
                 show_results=None,           # display mode of the figures of the engine (position clusters, error at interruption), None = mode of the run
                 ):
     """Multislice mixed-state ptychography by the least-squares maximum-likelihood (LSQML) method.
@@ -1510,6 +1554,9 @@ def LSQML_engine(iter_max, s_O, s_P,
             device = torch.device("mps")
         else:
             device = torch.device("cpu")
+
+    if random_seed is not None:
+        torch.manual_seed(random_seed)
 
     sy, sx, dy, dx = data_4D.shape
     n_state = proben0.shape[0]
@@ -1577,6 +1624,7 @@ def LSQML_engine(iter_max, s_O, s_P,
     print_and_log(f'Step for Updating Object: {s_O}')
     print_and_log(f'Step for Updating Probe: {s_P}')
     print_and_log(f'Noise Model: {noise_model}')
+    print_and_log(f'Random Seed: {random_seed}')
     if noise_model == 'poisson':
         print_and_log(f'Poisson Update Clipped: {poisson_clip}')
         if poisson_start_iteration > 0:
@@ -2196,6 +2244,7 @@ def ePIE_engine(iter_max, s_O, s_P,
                 FFT_phase_offset=None,
                 object_phase_update=False,   # True: the object phase is updated directly (O = A exp(i phi), chain rule) and kept unwrapped
                 fft_constraint_domain='complex',   # 'complex': L2/L1/L0 Fourier constraints on the object, 'log': on log O = ln A + i*phi with the unwrapped phase (needs object_phase_update)
+                random_seed=None,            # seed of the random block order and of the object state noise (torch.manual_seed), None = not fixed
                 show_results=None,           # display mode of the figures of the engine (position clusters, error at interruption), None = mode of the run
                 ):
     """Multislice mixed-state ptychography by the extended ptychographic iterative engine (ePIE / rPIE).
@@ -2215,6 +2264,9 @@ def ePIE_engine(iter_max, s_O, s_P,
         else:
             device = torch.device("cpu")
     
+    if random_seed is not None:
+        torch.manual_seed(random_seed)
+
     sy, sx, dy, dx = data_4D.shape
     n_state = proben0.shape[0]
     if objectn.ndim == 3:
@@ -2280,6 +2332,7 @@ def ePIE_engine(iter_max, s_O, s_P,
     print_and_log(f'Step for Updating Object: {s_O}')
     print_and_log(f'Step for Updating Probe: {s_P}')
     print_and_log(f'Noise Model: {noise_model}')
+    print_and_log(f'Random Seed: {random_seed}')
     if noise_model == 'poisson':
         print_and_log(f'Poisson Update Clipped: {poisson_clip}')
         if poisson_start_iteration > 0:
