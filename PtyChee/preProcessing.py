@@ -81,7 +81,7 @@ def realSpace_interpolation(data_4D, scan_step, interp_factor, block_size=32):
 
     The FFT along (sy, sx) is zero-padded (interp_factor >= 1) or cropped (interp_factor < 1) and transformed back,
     detector pixels are processed in block_size x block_size blocks to limit memory. Integer input is rounded and
-    clipped to its dtype range. scan_step is divided by interp_factor.
+    clipped to its dtype range, non-negative input stays non-negative. scan_step is divided by interp_factor.
     Returns the interpolated data (round(sy*interp_factor), round(sx*interp_factor), dy, dx) and the new scan step.
     """
     time_i0 = time.time()
@@ -108,14 +108,15 @@ def realSpace_interpolation(data_4D, scan_step, interp_factor, block_size=32):
             if interp_factor >= 1:
                 F_interp = torch.zeros((new_sy, new_sx, r1-r0, c1-c0), dtype=F.dtype)
 
-                y0 = (new_sy - sy) // 2
-                x0 = (new_sx - sx) // 2
+                # zero frequency (index n//2 after fftshift) stays at the zero frequency, also for odd sizes
+                y0 = new_sy//2 - sy//2
+                x0 = new_sx//2 - sx//2
 
                 F_interp[y0:y0+sy, x0:x0+sx] = F
 
             else:
-                y0 = (sy - new_sy) // 2
-                x0 = (sx - new_sx) // 2
+                y0 = sy//2 - new_sy//2
+                x0 = sx//2 - new_sx//2
 
                 F_interp = F[y0:y0+new_sy, x0:x0+new_sx]
 
@@ -126,6 +127,9 @@ def realSpace_interpolation(data_4D, scan_step, interp_factor, block_size=32):
 
             block_interp *= scale
             data_4D_interp[:, :, r0:r1, c0:c1] = block_interp
+
+    if data_4D.min() >= 0:      # intensities: remove the negative values from the ringing of the Fourier interpolation
+        data_4D_interp.clamp_(min=0)
 
     if not data_4D.dtype.is_floating_point:
         info = torch.iinfo(data_4D.dtype)
@@ -146,7 +150,7 @@ def recipSpace_interpolation(data_4D, interp_factor, block_size=32):
 
     The FFT along (dy, dx) is zero-padded (interp_factor >= 1) or cropped (interp_factor < 1) and transformed back,
     scan positions are processed in block_size x block_size blocks to limit memory. Integer input is rounded and
-    clipped to its dtype range.
+    clipped to its dtype range, non-negative input stays non-negative.
     Returns the interpolated data (sy, sx, round(dy*interp_factor), round(dx*interp_factor)).
     """
     time_i0 = time.time()
@@ -176,14 +180,15 @@ def recipSpace_interpolation(data_4D, interp_factor, block_size=32):
                     dtype=F.dtype
                 )
 
-                y0 = (new_dy - dy) // 2
-                x0 = (new_dx - dx) // 2
+                # zero frequency (index n//2 after fftshift) stays at the zero frequency, also for odd sizes
+                y0 = new_dy//2 - dy//2
+                x0 = new_dx//2 - dx//2
 
                 F_interp[:, :, y0:y0+dy, x0:x0+dx] = F
 
             else:
-                y0 = (dy - new_dy) // 2
-                x0 = (dx - new_dx) // 2
+                y0 = dy//2 - new_dy//2
+                x0 = dx//2 - new_dx//2
 
                 F_interp = F[:, :, y0:y0+new_dy, x0:x0+new_dx]
 
@@ -194,6 +199,9 @@ def recipSpace_interpolation(data_4D, interp_factor, block_size=32):
 
             block_interp *= scale
             data_4D_interp[y0_block:y1_block, x0_block:x1_block, :, :] = block_interp
+
+    if data_4D.min() >= 0:      # intensities: remove the negative values from the ringing of the Fourier interpolation
+        data_4D_interp.clamp_(min=0)
 
     if not data_4D.dtype.is_floating_point:
         info = torch.iinfo(data_4D.dtype)
