@@ -69,9 +69,17 @@ def FFT_Log(objectFunc):
 
 
 def Power_Spectrum_Log(objectFunc):
-    """Log of the power spectrum |FFT|^2 of an image, centred and clipped at 1e-12 (for display)."""
-    obj_fft = np.fft.fftshift(np.fft.fft2(objectFunc))
-    power_spectrum = np.abs(obj_fft * np.conj(obj_fft))
+    """Log of the power spectrum |FFT|^2 of an image, centred and clipped at 1e-12 (for display).
+
+    A Hann window suppresses the horizontal and vertical streaks caused by the non-periodic image borders. The mean is
+    removed before windowing and the zero frequency keeps the value of the unwindowed image; the noise level is unchanged.
+    """
+    ny, nx = objectFunc.shape
+    window = np.outer(np.sin(np.pi*(np.arange(ny)+0.5)/ny)**2, np.sin(np.pi*(np.arange(nx)+0.5)/nx)**2)
+    mean = np.sum(objectFunc * window) / np.sum(window)
+    obj_fft = np.fft.fftshift(np.fft.fft2((objectFunc - mean) * window))
+    power_spectrum = np.abs(obj_fft * np.conj(obj_fft)) / np.mean(window**2)
+    power_spectrum[ny//2, nx//2] = np.abs(np.sum(objectFunc, dtype=np.complex128))**2
     safe_ps = np.clip(power_spectrum, a_min=1e-12, a_max=None)
     return np.log(safe_ps)
 
